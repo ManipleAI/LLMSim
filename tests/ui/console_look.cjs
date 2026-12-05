@@ -48,6 +48,30 @@ async function deep(page) {
   }
 }
 
+async function scenarioSettings(browser, width) {
+  const page = await browser.newPage({ viewport: { width, height: 900 } });
+  try {
+    await page.goto(cfg.base + "/ui#lab/scenarios");
+    await page.locator("#lab-new").click();
+    await page.locator("#lab-mode-canvas").click();
+    await page.locator('#cv .cvb[data-key="agent"]').click();
+    await page.locator("#cv-panel h3").waitFor();
+    const bounds = await page.locator(".cv-wrap.open").evaluate(wrap => {
+      const canvas = wrap.querySelector("#cv").getBoundingClientRect();
+      const panel = wrap.querySelector("#cv-panel").getBoundingClientRect();
+      const items = wrap.querySelectorAll("#cv .cv-lane, #cv .cv-lane h4 span, #cv .cvb, #cv .cv-add");
+      const right = Math.max(...Array.from(items, item => item.getBoundingClientRect().right));
+      return { overflow: right - canvas.right, covered: panel.top < canvas.bottom && right > panel.left };
+    });
+    await page.mouse.move(10, 10);
+    await page.screenshot({ path: path.join(cfg.shots, `scenario-settings-${width}.png`) });
+    check(bounds.overflow <= 1, `canvas items extend ${Math.round(bounds.overflow)}px out of the canvas`);
+    check(!bounds.covered, "canvas items extend behind the settings panel");
+  } finally {
+    await page.close();
+  }
+}
+
 (async () => {
   fs.mkdirSync(cfg.shots, { recursive: true });
   const browser = await chromium.launch();
@@ -101,6 +125,9 @@ async function deep(page) {
     }
     if (cfg.deep && label === "desktop") await deep(page);
     await step(label + " · no script errors", async () => check(!errors.length, errors[0]));
+  }
+  for (const width of [1280, 1400]) {
+    await step(`${width}px · scenario settings leave the canvas visible`, () => scenarioSettings(browser, width));
   }
   await browser.close();
   if (knownOverflow) console.log("\nknown gap: " + knownOverflow + " phone pages run off the side (no phone layout yet)");

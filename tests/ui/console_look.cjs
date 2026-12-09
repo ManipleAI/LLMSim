@@ -72,6 +72,40 @@ async function scenarioSettings(browser, width) {
   }
 }
 
+// An area's name and help are the page's heading, so its list is the first thing in its card:
+// the first row starts right under the card's padding, as "Nothing here yet" does, with no line
+// above it that would draw an empty band at the top of the card.
+async function resultsList(browser) {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  try {
+    const top = () => page.locator("#lab-list").evaluate(list => {
+      const card = list.closest(".card"), s = getComputedStyle(card);
+      const inside = card.getBoundingClientRect().top + parseFloat(s.borderTopWidth) + parseFloat(s.paddingTop);
+      const first = list.querySelector("tr") || list.firstElementChild;
+      return { gap: first.getBoundingClientRect().top - inside, line: first.cells ? parseFloat(getComputedStyle(first.cells[0]).borderTopWidth) : 0 };
+    });
+    await page.goto(cfg.base + "/ui#lab/results");
+    if (!cfg.deep) {
+      await page.locator("#lab-list p").waitFor();
+      const empty = await top();
+      check(Math.abs(empty.gap) <= 1, `"Nothing here yet" starts ${Math.round(empty.gap)}px below the card's padding`);
+      // One result: the agent is this LLMSim's own OpenAI route, asked without a key, so the run fails at once.
+      const run = await page.request.post(cfg.base + "/api/scenarios/run", { data: { scenario: {
+        id: "look-results", agent: { name: "bot", driver: "openai", url: cfg.base + "/openai/v1" }, turns: [{ say: "hello", expect: { contains: "hello" } }] } } });
+      check(run.ok(), "the scenario did not run: HTTP " + run.status());
+      await page.reload();
+    }
+    await page.locator("#lab-list tr").first().waitFor({ timeout: 10000 });
+    const listed = await top();
+    await page.mouse.move(10, 10);
+    await page.screenshot({ path: path.join(cfg.shots, "results-list-1280.png") });
+    check(listed.line === 0, `a ${listed.line}px line runs above the first result`);
+    check(Math.abs(listed.gap) <= 1, `the first result starts ${Math.round(listed.gap)}px below the card's padding`);
+  } finally {
+    await page.close();
+  }
+}
+
 (async () => {
   fs.mkdirSync(cfg.shots, { recursive: true });
   const browser = await chromium.launch();
@@ -129,6 +163,7 @@ async function scenarioSettings(browser, width) {
   for (const width of [1280, 1400]) {
     await step(`${width}px · scenario settings leave the canvas visible`, () => scenarioSettings(browser, width));
   }
+  await step("1280px · the results list starts at the top of its card", () => resultsList(browser));
   await browser.close();
   if (knownOverflow) console.log("\nknown gap: " + knownOverflow + " phone pages run off the side (no phone layout yet)");
   console.log("\n" + passed + " passed, " + failed + " failed");

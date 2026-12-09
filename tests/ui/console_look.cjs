@@ -48,6 +48,30 @@ async function deep(page) {
   }
 }
 
+// The cards beside the rules on Answer rules are 16px apart like cards everywhere else, though the
+// first one, the rule picked or the hint to pick one, is drawn inside its own wrapper.
+async function answerRulesCards(browser) {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  try {
+    const gaps = () => page.locator("#v-behaviors .split > div:last-child").evaluate(column => {
+      const boxes = [...column.querySelectorAll(".card")].map(card => card.getBoundingClientRect()).filter(box => box.height > 0);
+      return boxes.slice(1).map((box, i) => Math.round(box.top - boxes[i].bottom));
+    });
+    await page.goto(cfg.base + "/ui#behaviors");
+    await page.locator("#bh-list .item").first().waitFor();
+    const none = await gaps();
+    await page.locator("#bh-list .item").first().click();
+    await page.locator("#bh-detail h2").waitFor();
+    const picked = await gaps();
+    await page.mouse.move(10, 10);
+    await page.screenshot({ path: path.join(cfg.shots, "answer-rules-cards-1280.png") });
+    check(none.length === 2 && none.every(gap => Math.abs(gap - 16) <= 1), "with no rule picked the cards are " + none.join("px, ") + "px apart");
+    check(picked.length === 2 && picked.every(gap => Math.abs(gap - 16) <= 1), "with a rule picked the cards are " + picked.join("px, ") + "px apart");
+  } finally {
+    await page.close();
+  }
+}
+
 async function scenarioSettings(browser, width) {
   const page = await browser.newPage({ viewport: { width, height: 900 } });
   try {
@@ -126,6 +150,7 @@ async function scenarioSettings(browser, width) {
     if (cfg.deep && label === "desktop") await deep(page);
     await step(label + " · no script errors", async () => check(!errors.length, errors[0]));
   }
+  await step("1280px · the cards on Answer rules are 16px apart", () => answerRulesCards(browser));
   for (const width of [1280, 1400]) {
     await step(`${width}px · scenario settings leave the canvas visible`, () => scenarioSettings(browser, width));
   }

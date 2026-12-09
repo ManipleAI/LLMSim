@@ -353,6 +353,8 @@
   .acc-actions .hint { color:var(--faint); font-size:12px; }
 
   /* ── behaviors, faults, evidence ─────────────────────────────────── */
+  /* The picked rule's card is drawn inside #bh-detail, out of reach of .card + .card. */
+  #bh-detail + .card { margin-top:16px; }
   pre.json { margin:6px 0 0; padding:10px 12px; background:var(--subtle); border:1px solid var(--border-soft); border-radius:7px;
              font:12px/1.5 var(--mono); white-space:pre-wrap; overflow-wrap:anywhere; max-height:320px; overflow:auto; }
   .call { font:12px/1.4 var(--mono); background:#fff; border:1px solid var(--border); border-radius:6px; padding:5px 8px; margin-top:6px; overflow-wrap:anywhere; }

@@ -172,6 +172,8 @@
   .lab-rows tr { cursor:pointer; }
   .lab-rows tr:hover td { background:var(--subtle); }
   .lab-rows tr.on td { background:var(--primary-tint); }
+  /* An area's list opens its card (its name is the page's heading): no line above the first row. */
+  #lab-list tr:first-child > td { border-top:0; }
 
   /* ── agent tests: an agent under test ───────────────────────────── */
   .sys-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(215px, 1fr)); gap:12px; margin-top:12px; }

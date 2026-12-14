@@ -1274,20 +1274,71 @@ def record(entry):
 # so these emit the same events the generators do, split so the middle can be
 # driven by whatever the upstream sends.
 
-def _delta_text(event):
-    """The text in one upstream SSE event, whichever format sent it."""
-    # Anthropic
-    if event.get("type") == "content_block_delta":
-        return (event.get("delta") or {}).get("text") or ""
-    # OpenAI chat
-    for choice in event.get("choices") or []:
-        piece = (choice.get("delta") or {}).get("content")
-        if piece:
-            return piece
-    # Responses
-    if event.get("type") == "response.output_text.delta":
-        return event.get("delta") or ""
-    return ""
+def relay_events(resp):
+    """An OpenAI-style upstream's stream as the canonical events the encoders take.
+
+    Text is passed on as it arrives. A tool call comes in fragments, told apart
+    by index, and is passed on whole once the upstream has finished.
+    """
+    calls, usage, reason, done, said = {}, {}, None, False, 0
+    for raw in resp:
+        line = raw.decode("utf-8", "replace").strip()
+        if not line.startswith("data:"):
+            continue
+        chunk = line[5:].strip()
+        if chunk == "[DONE]":
+            done = True
+            break
+        try:
+            ev = json.loads(chunk)
+        except json.JSONDecodeError:
+            continue
+        if ev.get("error"):
+            err = ev["error"]
+            raise ModelRouteError(502, "upstream_error", "LLMSim's upstream model failed: %s"
+                                  % (err.get("message") if isinstance(err, dict) else err))
+        usage = ev.get("usage") or usage
+        for choice in ev.get("choices") or []:
+            delta = choice.get("delta") or {}
+            if delta.get("content"):
+                said += len(delta["content"])
+                yield "text", delta["content"]
+            for part in delta.get("tool_calls") or []:
+                index = part.get("index")
+                if index is None:       # a few compatible servers leave it out
+                    index = len(calls) if part.get("id") or not calls else max(calls)
+                call = calls.setdefault(index, {"id": "", "name": "", "arguments": ""})
+                fn = part.get("function") or {}
+                call["id"] = part.get("id") or call["id"]
+                call["name"] = fn.get("name") or call["name"]
+                call["arguments"] += fn.get("arguments") or ""
+            reason = choice.get("finish_reason") or reason
+    if not (done or reason):
+        raise ModelRouteError(502, "upstream_error",
+                              "LLMSim's upstream model closed the stream before the answer was finished.")
+    for index in sorted(calls):
+        call = calls[index]
+        yield "call", {"id": call["id"] or rand_id("call_", 20), "name": call["name"],
+                       "arguments": call["arguments"] or "{}"}
+    if calls and reason != "length":
+        reason = "tool_calls"
+    written = said + sum(len(c["arguments"]) for c in calls.values())
+    yield "end", {"reason": reason or "stop", "usage": {
+        "input": usage.get("prompt_tokens") or 0,
+        "output": usage.get("completion_tokens") or max(1, written // 4),
+        "cached": (usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0,
+        "reasoning": (usage.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0}}
+
+
+def relay_guard(events):
+    """Whatever goes wrong reading the upstream, as an error the client can be told."""
+    try:
+        yield from events
+    except ModelRouteError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - a dropped connection, a timeout, an event of the wrong shape
+        raise ModelRouteError(502, "upstream_error", "LLMSim's upstream model stream broke: %s: %s"
+                              % (type(exc).__name__, exc))
 
 
 def _stream_open(shape, model):
@@ -6386,18 +6437,15 @@ class Handler(BaseHTTPRequestHandler):
             log("client closed the stream early")
             raise
 
-    def relay_stream(self, shape, model, messages, tools_body, entry_started):
+    def relay_stream(self, shape, model, messages, body, entry_started):
         """Forward the upstream's own stream, re-framed for this client.
 
-        Two streams, not one: the upstream speaks its format and the client
-        asked for theirs, so every delta is unwrapped and rewritten. What is
-        preserved is the timing — the pauses are the model's, which is the
-        only part of a streamed demo that cannot be faked convincingly.
+        The upstream's events are read into the canonical ones and written by
+        the same encoders the model routes use, so text, tool calls, the finish
+        reason and the usage all reach the client, with the model's own timing.
 
-        On a failure before the first byte this falls back to the buffered
-        path, which can still answer with a proper error. After the first
-        byte it cannot: the status is already sent, so the stream is ended
-        and the reason goes to the log.
+        A failure before the first byte can still be a proper error (or the
+        scripted fallback); after it, upstream_serve reports it in the stream.
         """
         up = CONFIG["upstream"]
         if up["format"] == "anthropic":
@@ -6407,10 +6455,12 @@ class Handler(BaseHTTPRequestHandler):
         else:
             url, headers = up["url"] + "/v1/chat/completions", {"Authorization": "Bearer " + up["key"]}
             payload = {"model": up["model"], "messages": messages, "stream": True}
-        if tools_body:
-            payload["tools"] = tools_body
+        if body.get("tools"):
+            payload["tools"] = body["tools"]
         for field, value in (up.get("params") or {}).items():
             payload.setdefault(field, value)
+        if up["format"] != "anthropic":
+            payload.setdefault("stream_options", {"include_usage": True})   # or no usage is sent
         headers["content-type"] = "application/json"
 
         req = urllib.request.Request(url, data=json.dumps(payload).encode(), headers=headers)
@@ -6431,59 +6481,13 @@ class Handler(BaseHTTPRequestHandler):
                 return None
             return self.refuse(502, "upstream_error", failure)
 
-        started, sent = False, []
-        try:
-            for raw in resp:
-                line = raw.decode("utf-8", "replace").strip()
-                if not line.startswith("data:"):
-                    continue
-                chunk = line[5:].strip()
-                if chunk in ("", "[DONE]"):
-                    continue
-                try:
-                    event = json.loads(chunk)
-                except json.JSONDecodeError:
-                    continue
-                piece = _delta_text(event)
-                if not piece:
-                    continue
-                if not started:
-                    self.begin_stream()
-                    for head in _stream_open(shape, model):
-                        self.write_event(head[0], head[1])
-                    started = True
-                sent.append(piece)
-                for ev in _stream_delta(shape, piece):
-                    self.write_event(ev[0], ev[1])
-            if not started:
-                # The upstream answered with nothing streamable. Emit an
-                # empty-but-well-formed stream rather than nothing, so the
-                # client sees a completed response instead of a dropped
-                # connection it has to guess about.
-                self.begin_stream()
-                for ev in _stream_open(shape, model):
-                    self.write_event(ev[0], ev[1])
-                for ev in _stream_close(shape, ""):
-                    self.write_event(ev[0], ev[1])
-                return None
-            for ev in _stream_close(shape, "".join(sent)):
-                self.write_event(ev[0], ev[1])
-            capture_note(self, route="relay", rule="relay:" + CONFIG["upstream"]["model"], text="".join(sent))
-            session_capture(self.ctx, "relay", "relay:" + CONFIG["upstream"]["model"],
-                            {"text": "".join(sent)}, int((time.time() - entry_started) * 1000))
-        except Exception as exc:
-            log("relay stream broke mid-flight: %s" % exc)
-        finally:
-            try:
-                resp.close()
-            except Exception:
-                pass
-        return None
+        events = anthropic_events(resp) if up["format"] == "anthropic" else relay_events(resp)
+        return self.upstream_serve(resp, relay_guard(events), "relay", up["model"], shape, model, True, body, messages, entry_started)
 
     def upstream_serve(self, resp, events, route, plan, shape, model, stream, body, messages, started):
         """Answer from an open stream of a real model, in the shape the client asked.
 
-        `route` is which real model it is (anthropic) and `plan` the
+        `route` is which real model it is (anthropic or relay) and `plan` the
         model it was asked for; `events` is its stream as canonical events.
 
         Whole when the client did not ask for a stream, and otherwise piece by
@@ -6746,7 +6750,7 @@ class Handler(BaseHTTPRequestHandler):
                 # followed by everything at once is not that.
                 self.trace["Rule"] = "relay:" + CONFIG["upstream"]["model"]
                 if stream:
-                    return self.relay_stream(shape, model, messages, body.get("tools"), entry_started=started)
+                    return self.relay_stream(shape, model, messages, body, entry_started=started)
                 turn = upstream_turn(messages, declared, body.get("tools"))
                 name = "relay:" + CONFIG["upstream"]["model"]
             except UpstreamError as exc:

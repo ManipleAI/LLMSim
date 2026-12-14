@@ -6,7 +6,8 @@ it refuses a request that declares tools unless `reasoning_effort` is set, and s
 
 What is checked: the upstream's own words reach the caller (they were hidden behind "400 Bad Request");
 extra request fields can be set (environment or API) and fix that refusal; an empty saved upstream does
-not switch off one the environment sets; and the routing view says what really answers.
+not switch off one the environment sets; the routing view says what really answers; and a streamed answer
+keeps its tool calls, finish reason and usage, from either upstream format to any client.
 """
 
 import json
@@ -17,12 +18,44 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from kit import Sim, free_port, run_cases  # noqa: E402
+from kit import ANTHROPIC_KEY, OPENAI_KEY, Sim, free_port, run_cases  # noqa: E402
 
 REFUSAL = ("Function tools with reasoning_effort are not supported for the-model in /v1/chat/completions. "
            "To use function tools, set reasoning_effort to 'none'.")
 TOOLS = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object", "properties": {}}}}]
 SEEN = []
+
+
+def openai_stream(ask):
+    """What an OpenAI-style upstream streams: two tool calls in fragments by index, or plain text."""
+    def part(index, **fields):
+        return {"choices": [{"index": 0, "delta": {"tool_calls": [dict(fields, index=index)]}}]}
+    if ask == "answer in words":
+        events = [{"choices": [{"index": 0, "delta": {"content": piece}}]} for piece in ("from the ", "stand-in")]
+        finish = "stop"
+    else:
+        events = [part(0, id="call_a", type="function", function={"name": "lookup", "arguments": ""}),
+                  part(0, function={"arguments": '{"q": '}),
+                  part(1, id="call_b", type="function", function={"name": "lookup", "arguments": ""}),
+                  part(1, function={"arguments": '{"q": "two"}'}),
+                  part(0, function={"arguments": '"one"}'})]
+        finish = "tool_calls"
+    if ask == "cut short":
+        return events[:2]
+    return events + [{"choices": [{"index": 0, "delta": {}, "finish_reason": finish}]},
+                     {"choices": [], "usage": {"prompt_tokens": 31, "completion_tokens": 9}}, "[DONE]"]
+
+
+def anthropic_stream(ask):
+    """The same as an Anthropic upstream streams it."""
+    events = [{"type": "message_start", "message": {"usage": {"input_tokens": 31, "output_tokens": 1}}},
+              {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "toolu_a", "name": "lookup", "input": {}}},
+              {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": '{"q": '}},
+              {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": '"one"}'}},
+              {"type": "content_block_stop", "index": 0},
+              {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 9}},
+              {"type": "message_stop"}]
+    return events[:3] if ask == "cut short" else events
 
 
 class Upstream(BaseHTTPRequestHandler):
@@ -32,6 +65,16 @@ class Upstream(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers.get("content-length", 0))) or b"{}")
         SEEN.append(body)
+        if body.get("stream") and (not body.get("tools") or "reasoning_effort" in body or self.path.endswith("/v1/messages")):
+            stream = anthropic_stream if self.path.endswith("/v1/messages") else openai_stream
+            asked = [m["content"] for m in body["messages"] if m.get("role") == "user"][-1]
+            raw = "".join("data: %s\n\n" % (e if isinstance(e, str) else json.dumps(e)) for e in stream(asked)).encode()
+            self.send_response(200)
+            self.send_header("content-type", "text/event-stream")
+            self.send_header("content-length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
         if body.get("tools") and "reasoning_effort" not in body:
             out, status = {"error": {"message": REFUSAL, "type": "invalid_request_error"}}, 400
         else:
@@ -129,6 +172,102 @@ def case_the_routing_view_says_what_really_answers():
         sim.stop()
 
 
+def events_of(text):
+    return [json.loads(line[6:]) for line in str(text).splitlines() if line.startswith("data: ") and line != "data: [DONE]"]
+
+
+def streamed_chat(sim, ask):
+    status, text = sim.chat(ask, tools=TOOLS, stream=True, stream_options={"include_usage": True})
+    assert status == 200, (status, text)
+    calls, said, finish, usage, error = {}, "", None, None, None
+    for ev in events_of(text):
+        usage, error = ev.get("usage") or usage, ev.get("error") or error
+        for choice in ev.get("choices") or []:
+            said += choice["delta"].get("content") or ""
+            finish = choice.get("finish_reason") or finish
+            for c in choice["delta"].get("tool_calls") or []:
+                calls[c["index"]] = (c["id"], c["function"]["name"], json.loads(c["function"]["arguments"]))
+    return [calls[i] for i in sorted(calls)], said, finish, usage, error
+
+
+def streamed_messages(sim, ask):
+    status, text = sim.api("POST", "/anthropic/v1/messages",
+                           {"model": "claude-sonnet-5", "max_tokens": 100, "stream": True, "messages": [{"role": "user", "content": ask}],
+                            "tools": [{"name": "lookup", "input_schema": {"type": "object", "properties": {}}}]},
+                           {"x-api-key": ANTHROPIC_KEY, "anthropic-version": "2023-06-01"})
+    assert status == 200, (status, text)
+    events = events_of(text)
+    calls = [e["content_block"] for e in events if e["type"] == "content_block_start" and e["content_block"]["type"] == "tool_use"]
+    args = [json.loads(e["delta"]["partial_json"]) for e in events if e.get("delta", {}).get("type") == "input_json_delta"]
+    last = [e for e in events if e["type"] == "message_delta"]
+    return [(c["id"], c["name"], a) for c, a in zip(calls, args)], last[0] if last else None, events
+
+
+def streaming_sim(fmt="openai"):
+    sim = Sim(env=dict(ENV, LLMSIM_UPSTREAM_FORMAT=fmt, LLMSIM_UPSTREAM_PARAMS='{"reasoning_effort": "none"}')).start()
+    status, body = sim.api("PUT", "/api/routing", {"default": "relay"})
+    assert status == 200, body
+    return sim
+
+
+BOTH_CALLS = [("call_a", "lookup", {"q": "one"}), ("call_b", "lookup", {"q": "two"})]
+
+
+def case_a_streamed_answer_keeps_its_tool_calls_finish_reason_and_usage():
+    sim = streaming_sim()
+    try:
+        SEEN.clear()
+        calls, _, finish, usage, _ = streamed_chat(sim, "look both up")
+        assert calls == BOTH_CALLS and finish == "tool_calls", (calls, finish)
+        assert (usage["prompt_tokens"], usage["completion_tokens"]) == (31, 9), usage
+        assert SEEN[-1]["stream_options"] == {"include_usage": True}, SEEN[-1]
+        captured = sim.api("GET", "/api/captures")[1]["captures"][-1]
+        assert captured["calls"] == ["lookup", "lookup"], captured
+        calls, last, _ = streamed_messages(sim, "look both up")
+        assert calls == BOTH_CALLS and last["delta"]["stop_reason"] == "tool_use", (calls, last)
+        assert (last["usage"]["input_tokens"], last["usage"]["output_tokens"]) == (31, 9), last
+        status, text = sim.api("POST", "/openai/v1/responses", {"model": "gpt-5", "input": "look both up", "stream": True, "tools": [
+            {"type": "function", "name": "lookup", "parameters": {"type": "object", "properties": {}}}]},
+            {"Authorization": "Bearer " + OPENAI_KEY})
+        items = [e["item"] for e in events_of(text) if e.get("type") == "response.output_item.done"]
+        assert [(i["call_id"], i["name"], json.loads(i["arguments"])) for i in items] == BOTH_CALLS, (status, items)
+    finally:
+        sim.stop()
+
+
+def case_an_anthropic_upstream_streams_its_tool_calls_too():
+    sim = streaming_sim("anthropic")
+    try:
+        calls, _, finish, usage, _ = streamed_chat(sim, "look it up")
+        assert calls == [("toolu_a", "lookup", {"q": "one"})] and finish == "tool_calls", (calls, finish)
+        assert (usage["prompt_tokens"], usage["completion_tokens"]) == (31, 9), usage
+        calls, last, _ = streamed_messages(sim, "look it up")
+        assert calls == [("toolu_a", "lookup", {"q": "one"})] and last["delta"]["stop_reason"] == "tool_use", (calls, last)
+    finally:
+        sim.stop()
+
+
+def case_streamed_text_still_arrives_with_the_upstreams_usage():
+    sim = streaming_sim()
+    try:
+        calls, said, finish, usage, _ = streamed_chat(sim, "answer in words")
+        assert (calls, said, finish) == ([], "from the stand-in", "stop"), (calls, said, finish)
+        assert (usage["prompt_tokens"], usage["completion_tokens"]) == (31, 9), usage
+    finally:
+        sim.stop()
+
+
+def case_a_stream_the_upstream_cuts_short_is_not_called_finished():
+    for fmt in ("openai", "anthropic"):
+        sim = streaming_sim(fmt)
+        try:
+            status, text = sim.chat("cut short", tools=TOOLS, stream=True)
+            assert "before the answer was finished" in str(text), (fmt, status, text)
+            assert '"finish_reason": "stop"' not in str(text), (fmt, text)
+        finally:
+            sim.stop()
+
+
 def make_sim():
     return Sim(env=ENV)
 
@@ -139,7 +278,9 @@ if __name__ == "__main__":
               case_extra_fields_set_through_the_api_fix_the_refusal, case_extra_fields_never_override_what_llmsim_builds,
               case_extra_fields_that_are_not_an_object_are_refused]
     own = [case_extra_fields_can_come_from_the_environment, case_an_empty_saved_upstream_does_not_switch_off_the_environments,
-           case_the_routing_view_says_what_really_answers]
+           case_the_routing_view_says_what_really_answers,
+           case_a_streamed_answer_keeps_its_tool_calls_finish_reason_and_usage, case_an_anthropic_upstream_streams_its_tool_calls_too,
+           case_streamed_text_still_arrives_with_the_upstreams_usage, case_a_stream_the_upstream_cuts_short_is_not_called_finished]
     failed = 0
     sim = make_sim().start()
     try:

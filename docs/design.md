@@ -674,7 +674,9 @@ tell the difference.
   through instead and shown in the log, because those really were billed.
 - **Streaming in relay mode is real.** The upstream is asked for a stream and
   its deltas are forwarded as they land, re-framed for whatever format the
-  client asked in — so the pauses are the model's. Scripted answers still
+  client asked in — so the pauses are the model's. A tool call is the
+  exception: it is passed on whole, once the upstream has finished it. A stream
+  the upstream cuts short ends in an error, not a finish. Scripted answers still
   stream from a finished turn, which is the right shape and a made-up rhythm.
 - **It has no idea what it is saying.** Answers are scripted. It proves a
   pipeline carries a response of a given shape; it proves nothing about

@@ -75,8 +75,9 @@
   #statusbar .chip.warn { border-color:#e6cf9f; background:var(--amber-tint); color:#7a5410; }
   #statusbar .chip:hover { border-color:#cfcfcf; }
   #statusbar .sb-host { font-family:var(--mono); font-size:11px; color:var(--faint); }
-  .home-spaces { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:14px; }
-  @media (max-width:1100px) { .home-spaces { grid-template-columns:1fr; } }
+  .home-spaces { display:grid; grid-template-columns:repeat(4, minmax(0, 1fr)); gap:14px; }
+  @media (max-width:1500px) { .home-spaces { grid-template-columns:repeat(2, minmax(0, 1fr)); } }
+  @media (max-width:900px) { .home-spaces { grid-template-columns:1fr; } }
   .home-space { background:var(--surface); border:1px solid var(--border); border-radius:10px; padding:16px 18px; display:flex; flex-direction:column; gap:6px; }
   .home-space h2 { margin:0; font-size:16px; }
   .home-space p { margin:0 0 6px; color:var(--muted); font-size:12.5px; }
@@ -85,6 +86,18 @@
   .home-space button b { display:block; font-size:13px; }
   .home-space button span { display:block; color:var(--muted); font-size:11.5px; }
   .home-space .open { margin-top:auto; align-self:flex-start; }
+  /* Core systems */
+  #sys-detail, #sys-detail .card { min-width:0; }
+  #v-systems .item .nm { font-family:inherit; }
+  #sa-list h2, #v-sysaccess .card h2 { margin-bottom:12px; }
+  .sy-wide { overflow-x:auto; }
+  .sy-wide td { white-space:nowrap; max-width:320px; overflow:hidden; text-overflow:ellipsis; }
+  .sy-wide td.ask { white-space:normal; max-width:none; min-width:220px; }
+  .sy-kv { display:grid; grid-template-columns:110px minmax(0, 1fr); gap:8px 12px; align-items:baseline; font-size:12.5px; margin:0; }
+  .sy-kv dt { color:var(--muted); } .sy-kv dd { margin:0; overflow-wrap:anywhere; }
+  .sy-scopes { display:flex; flex-wrap:wrap; gap:6px; }
+  .sy-scopes label { margin:0; }
+  .sy-secret { border:1px solid #cfe3d2; background:#eef6ef; border-radius:8px; padding:12px 14px; margin-top:14px; font-size:12.5px; }
   .dash-row td { vertical-align:top; }
   .dash-row .why { color:var(--muted); font-size:12px; }
   nav .foot { margin-top:auto; padding:14px 22px 16px; border-top:1px solid #222833; font-size:12.5px; color:var(--chrome-dim); }
@@ -480,11 +493,12 @@
   </div>
 
   <button class="home" data-view="overview" onclick="show('overview')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 11l9-7 9 7"/><path d="M5 10v10h14V10"/></svg><span>Home</span></button>
-  <!-- Three spaces, by what somebody came to do: simulate a model, test agents that use
-       one, or set up where answers come from. Each shows only its own pages. -->
+  <!-- Four spaces, by what somebody came to do: simulate a model, test agents that use
+       one, stand in for the systems they reach, or set up where answers come from. Each shows only its own pages. -->
   <div class="spaces" role="group" aria-label="Space">
     <button data-space="simulate" onclick="openSpace('simulate')" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v11H8l-4 4z"/></svg><span>Simulate a model</span></button>
     <button data-space="test" onclick="openSpace('test')" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7l3 3 5-6M4 17l3 3 5-6M14 8h6M14 18h6"/></svg><span>Test agents</span></button>
+    <button data-space="systems" onclick="openSpace('systems')" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="3" width="16" height="6" rx="1.5"/><rect x="4" y="15" width="16" height="6" rx="1.5"/><path d="M12 9v6M8 6h.01M8 18h.01"/></svg><span>Core systems</span></button>
     <button data-space="settings" onclick="openSpace('settings')" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"/></svg><span>Settings</span></button>
   </div>
   <div class="navbody">
@@ -520,6 +534,11 @@
   <button data-view="lab/judges" onclick="show('lab/judges')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v18M7 21h10M5 7h14M5 7l-3 7a3 3 0 0 0 6 0zM19 7l-3 7a3 3 0 0 0 6 0z"/></svg><span>Judges</span></button>
   <button data-view="lab/reviews" onclick="show('lab/reviews')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg><span>Review queue</span></button>
   <button data-view="lab/variations" onclick="show('lab/variations')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3v12M18 9v12M6 15a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM18 3a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM6 15c0-4 12-2 12-6"/></svg><span>Variations</span></button>
+  </div>
+  <div class="navspace" data-space="systems" hidden>
+  <button data-view="systems" onclick="show('systems')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="3" width="16" height="6" rx="1.5"/><rect x="4" y="15" width="16" height="6" rx="1.5"/><path d="M12 9v6M8 6h.01M8 18h.01"/></svg><span>Systems</span></button>
+  <button data-view="sysaccess" onclick="show('sysaccess')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M16 7l3 3"/></svg><span>Access</span></button>
+  <button data-view="sysactivity" onclick="show('sysactivity')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"/></svg><span>Activity</span></button>
   </div>
   <div class="navspace" data-space="settings" hidden>
   <div class="group">Models</div>
@@ -1043,6 +1062,33 @@
     </div>
   </section>
 
+  <!-- ── Core systems ───────────────────────────────────────────────── -->
+  <section class="view" id="v-systems" hidden>
+    <div class="head"><div><h1>Core systems</h1><p>Ten simulated systems of one made-up company, Company0.</p></div></div>
+    <div class="body split">
+      <div class="list"><div class="scroll" id="sys-list"></div></div>
+      <div id="sys-detail"></div>
+    </div>
+  </section>
+  <section class="view" id="v-sysaccess" hidden>
+    <div class="head"><div><h1>Access</h1><p>Accounts agents sign in with. Each works on one system.</p></div></div>
+    <div class="body">
+      <div class="card"><h2>New account</h2><div id="sa-form"></div></div>
+      <div class="card"><h2>Accounts</h2><div id="sa-list"></div></div>
+    </div>
+  </section>
+  <section class="view" id="v-sysactivity" hidden>
+    <div class="head"><div><h1>Activity</h1><p>What was asked of the systems, and what was refused.</p></div>
+      <button class="btn ghost" onclick="syClear()">Clear</button></div>
+    <div class="body"><div class="card">
+      <div class="frow" style="margin-bottom:14px">
+        <div><label for="sy-f-system" style="margin-top:0">System</label><select id="sy-f-system" onchange="syActivity()"></select></div>
+        <div><label for="sy-f-outcome" style="margin-top:0">Result</label><select id="sy-f-outcome" onchange="syActivity()"><option value="">All</option><option value="ok">Answered</option><option value="refused">Refused</option><option value="fault">Fault</option><option value="error">Error</option></select></div>
+      </div>
+      <div id="sy-activity" class="sy-wide"></div>
+    </div></div>
+  </section>
+
   <!-- ── Settings: one page per model connection ────────────────────────── -->
   <section class="view" id="v-anthropic" hidden>
     <div class="head"><div><h1>Anthropic API</h1><p>Answer with a real Claude model, billed to an API key. Whether it is used is set under Where answers come from.</p></div></div>
@@ -1192,7 +1238,7 @@ const VIEW_ALIAS = { logs: "evidence", integrations: "overview", home: "overview
 // The space a page belongs to is the menu section its button is in. Home belongs to none.
 let VIEWKEY = "overview", SPACE = "simulate";
 const LAST_IN = {};
-const SPACE_FIRST = { simulate: "chat", test: "dashboard", settings: "routing" };
+const SPACE_FIRST = { simulate: "chat", test: "dashboard", settings: "routing", systems: "systems" };
 function spaceOf(key) {
   const b = document.querySelector(`nav .navspace button[data-view="${key}"]`);
   return b ? b.closest(".navspace").dataset.space : key.startsWith("lab/") ? "test" : null;
@@ -1331,6 +1377,9 @@ const HOME = [
   ["test", "Test agents", "Drive an agent through scenarios, stand in for its tools and the agents it talks to, and see what passes and what fails.",
     [["dashboard", "See what passes and fails", "Every scenario's last run, and why it failed"], ["lab/agents", "Add an agent to test", "Salesforce, SAP, ServiceNow, Azure Foundry or your own"],
      ["lab/scenarios", "Write a test", "On a canvas, as a form or as JSON"], ["lab/results", "Read a run", "Every step it took, in order"]]],
+  ["systems", "Core systems", "Stand in for Salesforce, SAP, ServiceNow, Databricks and six more: their APIs, their records and who may read them.",
+    [["systems", "Browse the systems", "Addresses, records and tools"], ["sysaccess", "Give an agent access", "An account with only the permissions it needs"],
+     ["sysactivity", "See what was asked", "Every call, and what was refused"]]],
   ["settings", "Settings", "Where answers come from, the model connections, how clients reach LLMSim, and what it keeps.",
     [["routing", "Decide where answers come from", "Your rules, an upstream or Anthropic"], ["anthropic", "Connect a real model", "An Anthropic or upstream key"],
      ["connect", "Connect a client", "Base URLs and keys"], ["capture", "Decide what is kept", "Capture, identity and who may send requests"]]],
@@ -1812,12 +1861,175 @@ PAGES.dashboard = { enter: dashLoad, poll: () => { if (DASH.until && Date.now() 
 let POLL = null;
 function pageEntered(v) {
   if (POLL) { clearInterval(POLL); POLL = null; }
+  // A secret is shown once: leaving the page it was made on takes it off the screen.
+  if (v !== "sysaccess" && SY.made) { SY.made = null; document.getElementById("sa-form").innerHTML = ""; }
   const page = PAGES[v];
   if (!page) return;
   if (page.enter) page.enter();
   if (page.poll) POLL = setInterval(() => { if (!document.hidden) page.poll(); }, 2000);
 }
 
+
+// ── Core systems ─────────────────────────────────────────────────────────
+let SY = { systems: [], picked: null, one: null, object: null, rows: null, accounts: [], made: null, newSystem: null };
+const SY_OUT = { ok: ["set", "answered"], refused: ["rec", "refused"], fault: ["err", "fault"], error: ["err", "error"] };
+const SY_FAULTS = [["none", "Working"], ["slow", "Slow to answer"], ["rate_limit", "Too many requests"], ["down", "Unavailable"], ["expired", "Session expired"]];
+const syName = (id) => (SY.systems.find((x) => x.id === id) || { name: id }).name;
+
+async function syLoad() {
+  const r = await REST("GET", "/api/systems");
+  if (!r.ok) return;
+  SY.systems = r.body.systems;
+  if (!SY.picked) SY.picked = SY.systems[0].id;
+  syList();
+  await syOpen(SY.picked);
+}
+function syList() {
+  let kind = "";
+  document.getElementById("sys-list").innerHTML = [...SY.systems].sort((a, b) => (a.kind === "Data platform") - (b.kind === "Data platform")).map((x) => {
+    const group = x.kind === "Data platform" ? "Data platforms" : "Business systems", head = group === kind ? "" : `<div class="prov">${group}</div>`;
+    kind = group;
+    return head + `<button class="item" aria-current="${x.id === SY.picked}" onclick="syOpen('${x.id}')"><span class="nm">${esc(x.name)}</span>${x.fault.mode !== "none" ? tagFor("err", "fault") : `<span style="color:var(--faint); font-size:11px">${x.calls ? x.calls + " calls" : ""}</span>`}</button>`;
+  }).join("");
+}
+async function syOpen(id) {
+  if (id !== SY.picked) SY.object = null;
+  SY.picked = id;
+  syList();
+  const r = await REST("GET", "/api/systems/" + id);
+  if (!r.ok || SY.picked !== id) return;
+  SY.one = r.body.system; SY.accounts = r.body.accounts;
+  SY.object = SY.object || SY.one.objects[0].id;
+  syDetail();
+  syRecords("");
+}
+function syDetail() {
+  const x = SY.one;
+  document.getElementById("sys-detail").innerHTML = `
+    <div class="card"><h2>${esc(x.name)}</h2><p class="help">${esc(x.kind)} · ${esc(x.api)}</p>
+      <dl class="sy-kv">
+        <dt>API</dt><dd class="mono">${esc(x.address)} ${copyBtn(x.address)}</dd>
+        <dt>MCP server</dt><dd class="mono">${esc(x.mcp)} ${copyBtn(x.mcp)}</dd>
+        <dt>Sign-in</dt><dd class="mono">POST ${esc(x.token)} ${copyBtn(x.token)}</dd>
+        <dt>Example</dt><dd class="mono">GET ${esc(x.try)}</dd>
+      </dl>
+      <div class="acc-actions" style="margin-top:14px; display:flex; gap:8px; flex-wrap:wrap; align-items:center">
+        <button class="btn" onclick="saFor('${x.id}')">Give access</button>
+        <button class="btn ghost" onclick="syReset()">Reset records</button>
+        <label for="sy-fault" style="margin:0 0 0 8px">State</label>
+        <select id="sy-fault" style="width:auto" onchange="syFault(this.value)">${SY_FAULTS.map(([v, t]) => `<option value="${v}" ${x.fault.mode === v ? "selected" : ""}>${t}</option>`).join("")}</select>
+        <span id="sy-note" style="font-size:12px"></span>
+      </div></div>
+    <div class="card"><h2>Records</h2>
+      <div class="frow" style="margin-bottom:12px">
+        <div><label for="sy-object" style="margin-top:0">Kind</label><select id="sy-object" onchange="SY.object = this.value; document.getElementById('sy-search').value = ''; syRecords('')">${x.objects.map((o) => `<option value="${esc(o.id)}" ${o.id === SY.object ? "selected" : ""}>${esc(o.id)} (${o.count})</option>`).join("")}</select></div>
+        <div><label for="sy-search" style="margin-top:0">Search</label><input id="sy-search" type="text" oninput="clearTimeout(SY.wait); SY.wait = setTimeout(() => syRecords(this.value), 250)"></div>
+      </div>
+      <div id="sy-records"></div></div>
+    <div class="card"><h2>Tools over MCP</h2>
+      <table class="sess-table">${x.tools.map((t) => `<tr><td class="mono">${esc(t.name)}</td><td>${esc(t.description.split(". ")[0].replace(/\.$/, ""))}</td></tr>`).join("")}</table></div>`;
+}
+async function syRecords(search) {
+  const id = SY.picked, object = SY.object, o = SY.one.objects.find((y) => y.id === object);
+  const r = await REST("GET", `/api/systems/${id}/records/${encodeURIComponent(object)}?limit=25&search=${encodeURIComponent(search)}`);
+  const el = document.getElementById("sy-records");
+  if (!el || id !== SY.picked || object !== SY.object) return;
+  if (!r.ok) { el.innerHTML = `<div class="empty">${esc(said(r.body))}</div>`; return; }
+  const { fields, records, total } = r.body;
+  el.innerHTML = `<p class="help">${esc(o.about)}. Permission: <span class="mono">${esc(o.scope)}.Read</span>${o.write ? ` and <span class="mono">${esc(o.scope)}.Write</span>` : ""}.</p>`
+    + (records.length ? `<div class="sy-wide"><table class="sess-table"><tr>${fields.map((f) => `<th>${esc(f)}</th>`).join("")}</tr>${records.map((row) => `<tr>${fields.map((f) => `<td title="${esc(row[f])}">${esc(row[f])}</td>`).join("")}</tr>`).join("")}</table></div>
+      <p class="help" style="margin:10px 0 0">${records.length} of ${total}</p>` : `<div class="empty">Nothing matches.</div>`);
+}
+async function syFault(mode) {
+  const r = await REST("PUT", `/api/systems/${SY.picked}/fault`, { mode });
+  note("sy-note", r.ok ? "Saved" : said(r.body), !r.ok);
+  const x = SY.systems.find((y) => y.id === SY.picked);
+  if (r.ok) { x.fault = r.body.fault; SY.one.fault = r.body.fault; syList(); }
+}
+async function syReset() {
+  if (!confirm(`Put ${SY.one.name} back to its first records? What agents created there is lost.`)) return;
+  const r = await REST("POST", `/api/systems/${SY.picked}/reset`, {});
+  if (r.ok) await syOpen(SY.picked);
+  note("sy-note", r.ok ? "Reset" : said(r.body), !r.ok);
+}
+
+// Access: the accounts.
+function saFor(system) { SY.newSystem = system; SY.made = null; show("sysaccess"); }
+async function saLoad() {
+  if (!SY.systems.length) { const r = await REST("GET", "/api/systems"); if (!r.ok) return; SY.systems = r.body.systems; }
+  SY.newSystem = SY.newSystem || SY.systems[0].id;
+  saForm();
+  await saList();
+}
+function saForm() {
+  const x = SY.systems.find((y) => y.id === SY.newSystem);
+  document.getElementById("sa-form").innerHTML = `
+    <div class="frow">
+      <div><label for="sa-system">System</label><select id="sa-system" onchange="SY.newSystem = this.value; SY.made = null; saForm()">${SY.systems.map((y) => `<option value="${y.id}" ${y.id === x.id ? "selected" : ""}>${esc(y.name)}</option>`).join("")}</select></div>
+      <div><label for="sa-name">Name</label><input type="text" id="sa-name" maxlength="80" placeholder="Invoice agent"></div>
+    </div>
+    <label>Permissions</label>
+    <div class="pick sy-scopes">${x.scopes.map((p) => `<label><input type="checkbox" value="${esc(p)}"> ${esc(p)}</label>`).join("")}</div>
+    <div style="margin-top:14px; display:flex; gap:10px; align-items:center"><button class="btn" onclick="saCreate()">Create account</button><span id="sa-note" style="font-size:12px"></span></div>
+    ${SY.made ? saMade() : ""}`;
+}
+function saMade() {
+  const x = SY.systems.find((y) => y.id === SY.made.account.system);
+  return `<div class="sy-secret"><b>Copy the secret now. It is not shown again.</b>
+    <dl class="sy-kv" style="margin-top:10px">
+      <dt>MCP server</dt><dd class="mono">${esc(x.mcp)} ${copyBtn(x.mcp)}</dd>
+      <dt>Client id</dt><dd class="mono">${esc(SY.made.account.clientId)} ${copyBtn(SY.made.account.clientId)}</dd>
+      <dt>Secret</dt><dd class="mono" id="sa-secret">${esc(SY.made.secret)} ${copyBtn(SY.made.secret)}</dd></dl>
+    <p style="margin:10px 0 0; color:var(--muted)">Over MCP, send the secret as a bearer token.</p></div>`;
+}
+async function saCreate() {
+  const scopes = [...document.querySelectorAll("#sa-form .sy-scopes input:checked")].map((b) => b.value);
+  const r = await REST("POST", "/api/systems/accounts", { system: SY.newSystem, name: document.getElementById("sa-name").value, scopes });
+  if (!r.ok) return note("sa-note", said(r.body), true);
+  SY.made = r.body;
+  saForm(); saList();
+}
+async function saList() {
+  const r = await REST("GET", "/api/systems/accounts");
+  const el = document.getElementById("sa-list");
+  if (!r.ok) return;
+  SY.accounts = r.body.accounts;
+  el.innerHTML = !SY.accounts.length ? `<div class="empty"><b>No accounts yet</b>Create one above, then give it to an agent.</div>`
+    : `<div class="sy-wide"><table class="sess-table"><tr><th>Name</th><th>System</th><th>Client id</th><th>Permissions</th><th>State</th><th></th></tr>${[...SY.accounts].reverse().map((a) => `<tr>
+      <td>${esc(a.name)}</td><td>${esc(syName(a.system))}</td><td class="mono">${esc(a.clientId)}</td><td class="ask">${esc(a.scopes.join(", ") || "none")}</td><td>${tagFor(a.active ? "set" : "err", a.active ? "on" : "off")}</td>
+      <td class="act"><button class="btn ghost" onclick="saChange('${esc(a.id)}', { active: ${!a.active} })">${a.active ? "Switch off" : "Switch on"}</button><button class="btn ghost" onclick="saSecret('${esc(a.id)}')">New secret</button><button class="btn ghost" onclick="saDrop('${esc(a.id)}')">Remove</button></td></tr>`).join("")}</table></div>`;
+}
+async function saChange(id, body) {
+  const r = await REST("PUT", "/api/systems/accounts/" + id, body);
+  if (r.ok && r.body.secret) { SY.made = r.body; SY.newSystem = r.body.account.system; saForm(); document.getElementById("sa-secret").scrollIntoView({ block: "center" }); }
+  saList();
+}
+function saSecret(id) { if (confirm("Make a new secret? The old one stops working now.")) saChange(id, { newSecret: true }); }
+async function saDrop(id) {
+  if (!confirm("Remove this account? Agents using it lose access now.")) return;
+  await REST("DELETE", "/api/systems/accounts/" + id);
+  saList();
+}
+
+// Activity.
+async function syActivity() {
+  if (!SY.systems.length) { const r = await REST("GET", "/api/systems"); if (!r.ok) return; SY.systems = r.body.systems; }
+  const pick = document.getElementById("sy-f-system");
+  if (!pick.options.length) pick.innerHTML = `<option value="">All</option>` + SY.systems.map((x) => `<option value="${x.id}">${esc(x.name)}</option>`).join("");
+  const r = await REST("GET", `/api/systems/activity?system=${pick.value}&outcome=${document.getElementById("sy-f-outcome").value}&limit=200`);
+  if (!r.ok) return;
+  document.getElementById("sy-activity").innerHTML = !r.body.activity.length ? `<div class="empty">Nothing asked yet.</div>`
+    : `<table class="sess-table"><tr><th>Time</th><th>System</th><th>Account</th><th>Over</th><th>Asked</th><th>Result</th></tr>${r.body.activity.map((a) => { const [cls, word] = SY_OUT[a.outcome] || ["", a.outcome]; return `<tr>
+      <td>${when_(a.at)}</td><td>${esc(syName(a.system))}</td><td>${esc(a.accountName || "unknown")}</td><td>${a.via === "mcp" ? "MCP" : "API"}</td><td class="ask mono">${esc(a.what)}${a.detail && a.outcome !== "ok" ? `<div style="color:var(--muted); font-family:var(--sans, inherit)">${esc(a.detail)}</div>` : ""}</td><td>${tagFor(cls, word)}</td></tr>`; }).join("")}</table>`;
+}
+async function syClear() {
+  if (!confirm("Clear the activity of every system?")) return;
+  await REST("DELETE", "/api/systems/activity");
+  syActivity();
+}
+PAGES.systems = { enter: syLoad };
+PAGES.sysaccess = { enter: saLoad };
+PAGES.sysactivity = { enter: syActivity, poll: syActivity };
 
 // ── Behaviors: rules ──────────────────────────────────────────────────────
 let BH = { rules: [], picked: null, mode: "view", defaultTurn: null, userDefault: false };

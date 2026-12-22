@@ -13,3 +13,7 @@ llmsim.secret
 # The console password and API key set in Settings (hashes, but still not for a repository).
 llmsim.access.json
 llmsim.access.json.tmp
+
+# The core systems: their records, and what was asked of them.
+systems/
+!testkit/systems/

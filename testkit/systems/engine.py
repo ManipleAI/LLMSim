@@ -1,0 +1,640 @@
+"""What every simulated system stands on: its records, who may read them, and what was asked.
+
+Each system's records are a SQLite file of their own, so a query sent to one can never reach
+another's. A query runs on a read-only connection with an authorizer that is asked about every
+table: what an account was not granted is refused by the database, however the SQL is written.
+"""
+
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import secrets
+import sqlite3
+import threading
+import time
+import uuid
+
+from .. import core
+from ..store import store
+from . import data
+from .catalogue import BOOLEANS, SYSTEMS, scope_named, scopes_of, table
+
+VERSION = "1"
+TOKEN_SECONDS = 3600
+KEEP_ACTIVITY = 5000
+QUERY_SECONDS = 10
+MAX_ROWS = 1000
+FAULTS = ("none", "slow", "rate_limit", "down", "expired")
+
+_LOCK = threading.RLock()
+_READY, _TOKENS, _SEED = set(), {}, {}
+
+
+class Refused(Exception):
+    """An answer that is not the data: kind is unauthenticated, forbidden, missing, bad, rate or down."""
+
+    def __init__(self, kind, message, **extra):
+        super().__init__(message)
+        self.kind, self.message, self.extra = kind, message, extra
+
+
+# -- the records --------------------------------------------------------------------------
+
+def folder():
+    path = store().path
+    base = core.DATA if path == ":memory:" else os.path.dirname(os.path.abspath(path))
+    out = os.environ.get("LLMSIM_SYSTEMS") or os.path.join(base, "systems")
+    os.makedirs(out, mode=0o700, exist_ok=True)
+    return out
+
+
+def _file(system):
+    return os.path.join(folder(), system + ".db")
+
+
+def _seed(system):
+    if not _SEED:
+        _SEED.update(data.build())
+    return _SEED[system]
+
+
+def _sqltype(values):
+    kinds = {type(v) for v in values if v is not None}
+    return "INTEGER" if kinds == {int} else "REAL" if kinds and kinds <= {int, float} else "TEXT"
+
+
+def fill(system):
+    """Write a system's records afresh."""
+    with _LOCK:
+        path = _file(system)
+        for tail in ("", "-wal", "-shm", "-journal"):
+            if os.path.exists(path + tail):
+                os.unlink(path + tail)
+        os.close(os.open(path, os.O_CREAT | os.O_WRONLY, 0o600))
+        db = sqlite3.connect(path)
+        with db:
+            db.execute("create table _meta (version text)")
+            db.execute("insert into _meta values (?)", (VERSION,))
+            for obj, rows in _seed(system).items():
+                cols = list(rows[0])
+                db.execute('create table "%s" (%s)' % (table(obj), ", ".join('"%s" %s' % (c, _sqltype([r[c] for r in rows])) for c in cols)))
+                db.executemany('insert into "%s" values (%s)' % (table(obj), ",".join("?" * len(cols))), [[r[c] for c in cols] for r in rows])
+            if system == "netsuite":          # SuiteQL asks one table for every kind of transaction
+                db.execute('create view "transaction" as select id, tranid, \'CustInvc\' as type, customername as entityname, trandate, total, currency, status from invoice '
+                           "union all select id, tranid, 'VendBill', vendorname, trandate, total, currency, status from vendorbill")
+        db.close()
+        _READY.add(path)
+
+
+def ready(system):
+    path = _file(system)
+    with _LOCK:
+        if path in _READY and os.path.exists(path):
+            return path
+        try:
+            db = sqlite3.connect("file:%s?mode=ro" % path, uri=True)
+            good = db.execute("select version from _meta").fetchone()[0] == VERSION
+            db.close()
+        except sqlite3.Error:
+            good = False
+        if not good:
+            fill(system)
+        _READY.add(path)
+    return path
+
+
+def columns(system, obj):
+    """[(name, TEXT|REAL|INTEGER)]"""
+    db = sqlite3.connect("file:%s?mode=ro" % ready(system), uri=True)
+    try:
+        return [(r[1], r[2]) for r in db.execute('pragma table_info("%s")' % table(obj))]
+    finally:
+        db.close()
+
+
+def shape(row):
+    return {k: bool(v) if k in BOOLEANS and v is not None else v for k, v in row.items()}
+
+
+# -- functions the vendors' SQL has and SQLite does not -------------------------------------
+
+def _date(v):
+    return dt.date.fromisoformat(str(v)[:10]) if v not in (None, "") else None
+
+
+def _months(day, n):
+    m = day.month - 1 + n
+    year, month = day.year + m // 12, m % 12 + 1
+    last = (dt.date(year + month // 12, month % 12 + 1, 1) - dt.timedelta(days=1)).day
+    return dt.date(year, month, min(day.day, last))
+
+
+def _shift(v, n, unit, sign=1):
+    if v is None or n is None:
+        return None
+    day, n, unit = _date(v), int(n) * sign, str(unit).lower().rstrip("s")
+    if unit == "day":
+        return (day + dt.timedelta(days=n)).isoformat()
+    if unit == "week":
+        return (day + dt.timedelta(days=7 * n)).isoformat()
+    return _months(day, n * {"month": 1, "quarter": 3, "year": 12}[unit]).isoformat()
+
+
+def _moved(v, amount, sign):
+    if isinstance(amount, str) and " " in amount:
+        n, unit = amount.split()
+        return _shift(v, n, unit, sign)
+    return _shift(v, amount, "day", sign)
+
+
+def _trunc(a, b):
+    if a is None or b is None:
+        return None
+    units = ("day", "week", "month", "quarter", "year")
+    unit, v = (a, b) if str(a).lower() in units else (b, a)
+    d, unit = _date(v), str(unit).lower()
+    d = {"day": d, "week": d - dt.timedelta(days=d.weekday()), "month": d.replace(day=1),
+         "quarter": d.replace(month=(d.month - 1) // 3 * 3 + 1, day=1), "year": d.replace(month=1, day=1)}[unit]
+    return d.isoformat()
+
+
+def _part(unit, v):
+    if v is None:
+        return None
+    d, unit = _date(v), str(unit).lower()
+    return {"year": d.year, "month": d.month, "day": d.day, "quarter": (d.month - 1) // 3 + 1, "week": d.isocalendar()[1], "dayofweek": d.isoweekday() % 7 + 1}[unit]
+
+
+def _datediff(*a):
+    if None in a:
+        return None
+    if len(a) == 3:                            # Snowflake: unit, from, to
+        x, y, unit = _date(a[1]), _date(a[2]), str(a[0]).lower().rstrip("s")
+        return (y.year - x.year) * 12 + y.month - x.month if unit == "month" else y.year - x.year if unit == "year" else (y - x).days
+    return (_date(a[0]) - _date(a[1])).days      # Databricks: to, from
+
+
+def _fmt(v, f):
+    """The patterns people use to name a month or a day: yyyy-MM, YYYY-MM, %Y-%m."""
+    if v is None:
+        return None
+    d, f = _date(v), str(f)
+    if "%" not in f:
+        for a, b in (("yyyy", "%Y"), ("YYYY", "%Y"), ("MMMM", "%B"), ("Mon", "%b"), ("MM", "%m"), ("dd", "%d"), ("DD", "%d")):
+            f = f.replace(a, b)
+    return d.strftime(f)
+
+
+FUNCTIONS = {
+    "date_trunc": (2, _trunc), "trunc": (2, _trunc), "year": (1, lambda v: _part("year", v)), "month": (1, lambda v: _part("month", v)), "day": (1, lambda v: _part("day", v)),
+    "quarter": (1, lambda v: _part("quarter", v)), "extract_part": (2, _part), "date_part": (2, _part), "date_sub": (2, lambda v, n: _moved(v, n, -1)), "date_add": (2, lambda v, n: _moved(v, n, 1)),
+    "dateadd": (3, lambda u, n, v: _shift(v, n, u)), "add_months": (2, lambda v, n: _shift(v, n, "month")), "datediff": (-1, _datediff), "date_diff": (-1, _datediff),
+    "to_date": (-1, lambda *a: str(a[0])[:10] if a[0] else None), "date_format": (2, _fmt), "to_char": (2, _fmt), "to_varchar": (-1, lambda *a: _fmt(*a) if len(a) == 2 else (None if a[0] is None else str(a[0]))),
+    "format_date": (2, lambda f, v: _fmt(v, f)), "nvl": (2, lambda a, b: b if a is None else a), "concat": (-1, lambda *a: None if None in a else "".join(str(x) for x in a)),
+    "safe_divide": (2, lambda a, b: None if not b or a is None else a / float(b)), "try_divide": (2, lambda a, b: None if not b or a is None else a / float(b)),
+    "div0": (2, lambda a, b: None if a is None or b is None else 0 if b == 0 else a / float(b)), "regexp": (2, lambda p, v: v is not None and re.search(p, str(v)) is not None),
+}
+
+
+# -- asking ---------------------------------------------------------------------------------
+
+def ask(system, sql, params=(), may=None, limit=MAX_ROWS):
+    """(columns, rows, more) for one SELECT. `may(object)` is asked about every table it reads."""
+    db = sqlite3.connect("file:%s?mode=ro" % ready(system), uri=True)
+    db.create_function("current_date_", 0, lambda: data.TODAY.isoformat())
+    for name, (n, fn) in FUNCTIONS.items():
+        db.create_function(name, n, fn)
+    names = {table(o).lower(): o for o in SYSTEMS[system]["objects"]}
+    denied, until = [], time.time() + QUERY_SECONDS
+
+    def guard(action, a, b, _db, _src):
+        if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_FUNCTION, getattr(sqlite3, "SQLITE_RECURSIVE", 33)):
+            return sqlite3.SQLITE_OK
+        if action == sqlite3.SQLITE_READ:
+            obj = names.get(str(a).lower())
+            if obj is None:
+                # A view's or a subquery's own columns; the tables under it are asked about themselves.
+                return sqlite3.SQLITE_OK if str(a).lower() not in ("_meta", "sqlite_master", "sqlite_schema", "sqlite_temp_master") else sqlite3.SQLITE_DENY
+            if may is None or may(obj):
+                return sqlite3.SQLITE_OK
+            denied.append(obj)
+        return sqlite3.SQLITE_DENY
+
+    db.set_authorizer(guard)
+    db.set_progress_handler(lambda: 1 if time.time() > until else 0, 20000)
+    try:
+        cur = db.execute(sql, params)
+        rows = cur.fetchmany(limit + 1)
+        return [c[0] for c in cur.description or []], [list(r) for r in rows[:limit]], len(rows) > limit
+    except (sqlite3.Error, sqlite3.Warning) as exc:
+        if denied:
+            raise Refused("forbidden", "No permission to read %s." % denied[0], object=denied[0])
+        text = str(exc)
+        if "interrupted" in text:
+            raise Refused("bad", "The query ran longer than %d seconds and was stopped." % QUERY_SECONDS)
+        if "prohibited" in text or "not authorized" in text:
+            raise Refused("bad", "That statement is not allowed here. Only a SELECT is.")
+        raise Refused("bad", text)
+    finally:
+        db.close()
+
+
+# -- SQL as each warehouse writes it ---------------------------------------------------------
+
+_AFTER = {"where", "group", "order", "limit", "on", "join", "inner", "left", "right", "full", "cross", "union", "having", "using", "qualify", "intersect", "except", "natural", "outer", "window", "offset"}
+
+
+def _outside_strings(sql, fn):
+    """Apply fn to the SQL between string literals, leaving the literals as they are."""
+    held = []
+
+    def keep(m):
+        held.append(m.group(0))
+        return "\x00%d\x00" % (len(held) - 1)
+    out = fn(re.sub(r"'(?:[^']|'')*'", keep, sql))
+    return re.sub("\x00(\\d+)\x00", lambda m: held[int(m.group(1))], out)
+
+
+def warehouse_sql(system, sql, schema=None):
+    """A statement in the vendor's dialect as SQLite reads it. What it cannot say is refused by name."""
+    spec = SYSTEMS[system]
+    sql = re.sub(r"--[^\n]*|/\*.*?\*/", " ", sql, flags=re.S).strip().rstrip(";").strip()
+    if not sql:
+        raise Refused("bad", "The statement is empty.")
+    catalog = spec.get("catalog", "")
+    sql = re.sub(r"(?i)\binterval\s+'(\d+)\s*'\s*(day|week|month|quarter|year)", r"interval \1 \2", sql)
+    sql = re.sub(r"(?i)\binterval\s+'(\d+)\s+(day|week|month|quarter|year)s?'", r"interval \1 \2", sql)
+
+    def change(s):
+        if ";" in s:
+            raise Refused("bad", "One statement at a time.")
+        if not re.match(r"(?i)\s*(select|with)\b|\s*\(", s):
+            raise Refused("bad", "This simulated %s answers SELECT statements only." % spec["name"])
+        s = re.sub(r"`([^`]+)`", r"\1", s)
+        s = re.sub(r'"([A-Za-z_][\w$]*)"', r"\1", s)
+        if catalog:
+            s = re.sub(r"(?i)(?<![\w.])%s\s*\.\s*(?=\w+\s*\.)" % re.escape(catalog), "", s)
+        if system == "netsuite":
+            s = re.sub(r"(?i)\btransaction\b", '"transaction"', s)      # a keyword here, a table there
+        else:
+            for obj in spec["objects"]:
+                sch, name = obj.split(".")
+                # A bare name only right after FROM or JOIN: after a comma it may as well be a column.
+                for pattern, before in [(r"%s\s*\.\s*%s" % (sch, name), r"|,\s*")] + ([(name, "")] if schema and schema.lower() == sch.lower() else []):
+                    def one(m, obj=obj, name=name):
+                        following = (m.group(3) or "").lower()
+                        alias = "" if following and following not in _AFTER else " AS " + name
+                        return "%s%s%s%s" % (m.group(1), table(obj), alias, m.group(2) or "")
+                    s = re.sub(r"(?i)(\b(?:from|join)\s+%s)%s\b(?!\s*[.(])((?:\s+(?:as\s+)?(\w+))?)" % (before, pattern), one, s)
+        s = re.sub(r"(?i)\binterval\s+(\d+)\s+(day|week|month|quarter|year)s?\b", r"'\1 \2'", s)
+        s = re.sub(r"(?i)\b(current_date|current_timestamp|getdate|curdate|sysdate)\b(\s*\(\s*\))?", "current_date_()", s)
+        s = re.sub(r"(?i)(current_date_\(\)|\b[\w.]+)\s*([-+])\s*('\d+ \w+')", lambda m: "%s(%s, %s)" % ("date_sub" if m.group(2) == "-" else "date_add", m.group(1), m.group(3)), s)
+        s = re.sub(r"(?i)\bextract\s*\(\s*(\w+)\s+from\s+", r"extract_part('\1', ", s)
+        s = re.sub(r"(?i)\b(date_trunc|datediff|date_diff|timestamp_trunc)\s*\(\s*(day|week|month|quarter|year)s?\s*,", r"\1('\2',", s)
+        s = re.sub(r"(?i)\bdateadd\s*\(\s*(\w+)\s*,", r"dateadd('\1',", s)
+        s = re.sub(r"(?i),\s*(day|week|month|quarter|year)\s*\)", r", '\1')", s)
+        s = re.sub(r"(?i)\bdate\s+(?=\x00)", "", s)
+        s = re.sub(r"::\s*\w+(\s*\(\s*\d+(\s*,\s*\d+)?\s*\))?", "", s)
+        s = re.sub(r"(?i)\bas\s+(string|varchar|date|timestamp)\s*\)", "AS TEXT)", s)
+        s = re.sub(r"(?i)\bas\s+(decimal|numeric|number|float64|double|float)\s*(\(\s*\d+(\s*,\s*\d+)?\s*\))?\s*\)", "AS REAL)", s)
+        s = re.sub(r"(?i)\bilike\b", "LIKE", s)
+        return s
+    return _outside_strings(sql, change)
+
+
+def warehouse(system, sql, may, schema=None, limit=MAX_ROWS):
+    """Run a warehouse statement, SHOW and DESCRIBE included."""
+    text = sql.strip().rstrip(";").strip()
+    objects = SYSTEMS[system]["objects"]
+    m = re.match(r"(?i)show\s+(tables|schemas|databases|catalogs)\b(?:.*?\b(?:in|from)\s+(?:schema\s+)?([\w.`\"-]+))?", text)
+    if m:
+        seen = [o for o in objects if may(o)]
+        if m.group(1).lower() in ("databases", "catalogs"):
+            return ["name"], [[SYSTEMS[system]["catalog"]]], False
+        if m.group(1).lower() == "schemas":
+            return ["name"], [[s] for s in dict.fromkeys(o.split(".")[0] for o in seen)], False
+        want = (m.group(2) or schema or "").strip('`"').split(".")[-1].lower()
+        return ["schema", "name"], [o.split(".") for o in seen if not want or o.split(".")[0].lower() == want], False
+    m = re.match(r"(?i)(?:describe|desc)\s+(?:table\s+)?([\w.`\"-]+)", text)
+    if m:
+        name = m.group(1).replace("`", "").replace('"', "").lower()
+        obj = next((o for o in objects if name.endswith(o.lower()) or (schema and (schema + "." + name).lower() == o.lower())), None)
+        if not obj:
+            raise Refused("bad", "no such table: %s" % m.group(1))
+        if not may(obj):
+            raise Refused("forbidden", "No permission to read %s." % obj, object=obj)
+        return ["col_name", "data_type"], [[n, {"TEXT": "string", "REAL": "double", "INTEGER": "bigint"}[t]] for n, t in columns(system, obj)], False
+    return ask(system, warehouse_sql(system, sql, schema), (), may, limit)
+
+
+# -- one kind of record -----------------------------------------------------------------------
+
+def select(system, obj, where="", params=(), order="", limit=50, offset=0):
+    """(rows, total) of one object's records."""
+    base = 'from "%s"%s' % (table(obj), " where " + where if where else "")
+    total = ask(system, "select count(*) " + base, params)[1][0][0]
+    cols, rows, _ = ask(system, "select * %s%s limit %d offset %d" % (base, " order by " + order if order else "", limit, offset), params, limit=max(limit, 1))
+    return [shape(dict(zip(cols, r))) for r in rows], total
+
+
+def find(system, obj, value, by=None):
+    spec = SYSTEMS[system]["objects"][obj]
+    for field in ([by] if by else [spec["key"]] + ([spec["shown"]] if spec["shown"] else [])):
+        rows, _ = select(system, obj, 'cast("%s" as text) = ?' % field, (str(value),), limit=1)
+        if rows:
+            return rows[0]
+    return None
+
+
+def _checked(system, obj, fields, new):
+    spec, cols = SYSTEMS[system]["objects"][obj], dict(columns(system, obj))
+    if not isinstance(fields, dict) or not fields:
+        raise Refused("bad", "The record is an object with at least one field.")
+    unknown = [k for k in fields if k not in cols]
+    if unknown:
+        raise Refused("bad", "No such field on %s: %s" % (obj, ", ".join(unknown[:3])), field=unknown[0])
+    if not new and spec["key"] in fields:
+        raise Refused("bad", "%s cannot be changed." % spec["key"], field=spec["key"])
+    missing = [f for f in spec["required"] if new and fields.get(f) in (None, "")]
+    if missing:
+        raise Refused("bad", "Required fields are missing: %s" % ", ".join(missing), field=missing[0], missing=missing)
+    out = {}
+    for k, v in fields.items():
+        if isinstance(v, (dict, list)):
+            raise Refused("bad", "%s is a single value." % k, field=k)
+        if isinstance(v, bool):
+            v = int(v)
+        if cols[k] in ("REAL", "INTEGER") and v is not None:
+            try:
+                v = float(v) if cols[k] == "REAL" else int(v)
+            except (TypeError, ValueError):
+                raise Refused("bad", "%s is a number." % k, field=k)
+        elif v is not None:
+            v = str(v)
+        out[k] = v
+    return out
+
+
+def _next(system, obj, field):
+    """The number after the highest one in use, written the way the others are."""
+    top = ask(system, 'select "%s" from "%s" order by length("%s") desc, "%s" desc limit 1' % (field, table(obj), field, field))[1]
+    if not top or top[0][0] is None:
+        return 1
+    if isinstance(top[0][0], int):
+        return top[0][0] + 1
+    m = re.match(r"^(.*?)(\d+)$", top[0][0])
+    return "%s%0*d" % (m.group(1), len(m.group(2)), int(m.group(2)) + 1) if m else uuid.uuid4().hex
+
+
+def create(system, obj, fields):
+    spec = SYSTEMS[system]["objects"][obj]
+    with _LOCK:
+        row = _checked(system, obj, fields, True)
+        key, today = spec["key"], data.TODAY.isoformat()
+        if not row.get(key):
+            if system == "salesforce":
+                last = ask(system, 'select max("Id") from "%s"' % table(obj))[1][0][0]
+                row[key] = "%s%010dAAA" % (last[:5], int(last[5:15]) + 1)
+            elif key == "sys_id":
+                row[key] = uuid.uuid4().hex
+            elif system == "businesscentral":
+                row[key] = str(uuid.uuid4())
+            else:
+                row[key] = _next(system, obj, key)
+        elif find(system, obj, row[key], key):
+            raise Refused("bad", "A record with %s %s already exists." % (key, row[key]), field=key, duplicate=True)
+        cols = [c for c, _ in columns(system, obj)]
+        if spec["shown"] and spec["shown"] in cols and not row.get(spec["shown"]) and spec["shown"] == "number":
+            row["number"] = _next(system, obj, "number")
+        started = {"opened_at": today + " 09:00:00", "created_at": today, "SalesOrderDate": today, "PurchaseOrderDate": today, "DocumentDate": today, "trandate": today, "invoiceDate": today,
+                   "CreatedDate": today + "T09:00:00.000+0000", "TransactionCurrency": data.CURRENCY, "DocumentCurrency": data.CURRENCY, "currency": data.CURRENCY, "currencyCode": data.CURRENCY,
+                   "active": "true", "OverallSDProcessStatus": "A", "PurchasingProcessingStatus": "03", "PaymentStatus": "open", "IsClosed": 0, "IsWon": 0}
+        first = {"incident": ("state", "1"), "change_request": ("state", "-5"), "sc_req_item": ("state", "1"), "requisitions": ("status", "draft"), "invoices": ("status", "pending_approval"), "suppliers": ("status", "active"),
+                 "timeOffEntries": ("status", "Submitted"), "vendorbill": ("status", "Pending Approval"), "invoice": ("status", "Open"), "salesInvoices": ("status", "Draft"), "Case": ("Status", "New")}.get(obj)
+        for c in cols:
+            if c not in row and c in started:
+                row[c] = started[c]
+        if first and not row.get(first[0]):
+            row[first[0]] = first[1]
+        _write(system, 'insert into "%s" (%s) values (%s)' % (table(obj), ",".join('"%s"' % c for c in row), ",".join("?" * len(row))), list(row.values()))
+        return find(system, obj, row[key], key)
+
+
+def update(system, obj, value, fields):
+    with _LOCK:
+        have = find(system, obj, value)
+        if not have:
+            return None
+        row, key = _checked(system, obj, fields, False), SYSTEMS[system]["objects"][obj]["key"]
+        _write(system, 'update "%s" set %s where "%s" = ?' % (table(obj), ", ".join('"%s" = ?' % c for c in row), key), list(row.values()) + [have[key]])
+        return find(system, obj, have[key], key)
+
+
+def delete(system, obj, value):
+    with _LOCK:
+        have = find(system, obj, value)
+        if have:
+            key = SYSTEMS[system]["objects"][obj]["key"]
+            _write(system, 'delete from "%s" where "%s" = ?' % (table(obj), key), [have[key]])
+        return have
+
+
+def _write(system, sql, params):
+    db = sqlite3.connect(ready(system), timeout=10)
+    try:
+        with db:
+            db.execute(sql, params)
+    finally:
+        db.close()
+
+
+# -- accounts: who may ask, and for what --------------------------------------------------------
+
+AREA = "systemaccounts"
+
+
+def _hash(secret):
+    return hashlib.sha256(secret.encode()).hexdigest()
+
+
+def account_view(a):
+    return {k: a[k] for k in ("id", "system", "name", "clientId", "scopes", "active", "created")}
+
+
+def accounts(system=None):
+    return [a for _, a, _ in store().docs(AREA) if system is None or a["system"] == system]
+
+
+def check_scopes(system, names):
+    out, wrong = [], []
+    for n in names or []:
+        s = scope_named(system, n)
+        (out if s else wrong).append(s or str(n))
+    if wrong:
+        raise Refused("bad", "%s has no permission called %s. It has: %s" % (SYSTEMS[system]["name"], ", ".join(wrong), ", ".join(scopes_of(system))))
+    return list(dict.fromkeys(out))
+
+
+def new_account(system, name, scopes):
+    """(account, secret). The secret is kept as a hash and shown this once."""
+    if system not in SYSTEMS:
+        raise Refused("missing", "There is no system called %s." % system)
+    name = str(name or "").strip()
+    if not name or len(name) > 80:
+        raise Refused("bad", "Give the account a name of up to 80 characters.")
+    secret = "sim_" + secrets.token_urlsafe(30)
+    account = {"id": core.new_id("acc-"), "system": system, "name": name, "clientId": "%s-%s" % (system, secrets.token_hex(6)), "hash": _hash(secret),
+               "scopes": check_scopes(system, scopes), "active": True, "created": core.now()}
+    store().put(AREA, account["id"], account)
+    return account, secret
+
+
+def change_account(account_id, body):
+    """(account, new secret or None)"""
+    with _LOCK:
+        a, secret = store().get(AREA, account_id), None
+        if not a:
+            raise Refused("missing", "There is no account %s." % account_id)
+        if "scopes" in body:
+            a["scopes"] = check_scopes(a["system"], body["scopes"])
+        if "active" in body:
+            a["active"] = bool(body["active"])
+        if body.get("name"):
+            a["name"] = str(body["name"])[:80]
+        if body.get("newSecret"):
+            secret = "sim_" + secrets.token_urlsafe(30)
+            a["hash"] = _hash(secret)
+        if secret or not a["active"]:
+            for t in [t for t, (who, _) in _TOKENS.items() if who == account_id]:
+                _TOKENS.pop(t, None)
+        store().put(AREA, account_id, a)
+        return a, secret
+
+
+def drop_account(account_id):
+    for t in [t for t, (who, _) in _TOKENS.items() if who == account_id]:
+        _TOKENS.pop(t, None)
+    return store().drop(AREA, account_id)
+
+
+def by_secret(system, secret, client_id=None):
+    if not secret:
+        return None
+    digest = _hash(secret)
+    return next((a for a in accounts(system) if secrets.compare_digest(a["hash"], digest) and (client_id is None or a["clientId"] == client_id)), None)
+
+
+def issue(account):
+    token = "simtok_" + secrets.token_urlsafe(32)
+    with _LOCK:
+        for t in [t for t, (_, until) in _TOKENS.items() if until < time.time()]:
+            _TOKENS.pop(t, None)
+        _TOKENS[token] = (account["id"], time.time() + TOKEN_SECONDS)
+    return token
+
+
+def by_token(system, token):
+    who, until = _TOKENS.get(token, (None, 0))
+    if not who:
+        return None
+    if until < time.time():
+        raise Refused("unauthenticated", "The access token has expired.", expired=True)
+    a = store().get(AREA, who)
+    return a if a and a["system"] == system else None
+
+
+def allowed(account, obj, action="Read"):
+    return "%s.%s" % (SYSTEMS[account["system"]]["objects"][obj]["scope"], action) in account["scopes"]
+
+
+def need(account, obj, action="Read"):
+    if not allowed(account, obj, action):
+        raise Refused("forbidden", "The account %s has no %s.%s permission." % (account["name"], SYSTEMS[account["system"]]["objects"][obj]["scope"], action), object=obj)
+
+
+# -- faults ---------------------------------------------------------------------------------------
+
+def fault(system):
+    return store().get("systemfaults", system) or {"mode": "none"}
+
+
+def set_fault(system, mode, times=None):
+    if mode not in FAULTS:
+        raise Refused("bad", "mode is one of %s." % ", ".join(FAULTS))
+    if times is not None and (not isinstance(times, int) or isinstance(times, bool) or times < 1):
+        raise Refused("bad", "times is a whole number of requests, 1 or more.")
+    if mode == "none":
+        store().drop("systemfaults", system)
+    else:
+        store().put("systemfaults", system, dict({"mode": mode}, **({"times": times} if times else {})))
+    return fault(system)
+
+
+def meet_fault(system):
+    """Do to this request what the system's fault says."""
+    with _LOCK:
+        f = fault(system)
+        if f["mode"] == "none":
+            return
+        if f.get("times"):
+            set_fault(system, f["mode"], f["times"] - 1) if f["times"] > 1 else set_fault(system, "none")
+    if f["mode"] == "slow":
+        time.sleep(float(os.environ.get("LLMSIM_SLOW_SECONDS") or 8))
+    elif f["mode"] == "rate_limit":
+        raise Refused("rate", "Too many requests. Try again in 30 seconds.")
+    elif f["mode"] == "expired":
+        raise Refused("unauthenticated", "The access token has expired.", expired=True)
+    else:
+        raise Refused("down", "The service is temporarily unavailable.")
+
+
+# -- what was asked ---------------------------------------------------------------------------------
+
+_LOG = {}
+
+
+def _activity():
+    path = os.path.join(folder(), "activity.db")
+    if path not in _LOG or not os.path.exists(path):
+        db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        os.chmod(path, 0o600)
+        db.execute("create table if not exists calls (id integer primary key autoincrement, at real, system text, account text, accountName text, via text, what text, object text, status integer, outcome text, detail text, ms integer)")
+        _LOG[path] = db
+    return _LOG[path]
+
+
+def note(system, account, via, what, obj, status, outcome, detail="", ms=0):
+    with _LOCK:
+        db = _activity()
+        cur = db.execute("insert into calls (at, system, account, accountName, via, what, object, status, outcome, detail, ms) values (?,?,?,?,?,?,?,?,?,?,?)",
+                         (core.now(), system, (account or {}).get("id", ""), (account or {}).get("name", ""), via, str(core.redact(what))[:600], obj or "", status, outcome, str(core.redact(detail))[:400], ms))
+        if cur.lastrowid % 200 == 0:
+            db.execute("delete from calls where id <= ?", (cur.lastrowid - KEEP_ACTIVITY,))
+
+
+def activity(system=None, account=None, outcome=None, since=0, limit=200):
+    sql, args = "select id, at, system, account, accountName, via, what, object, status, outcome, detail, ms from calls where id > ?", [since]
+    for field, value in (("system", system), ("account", account), ("outcome", outcome)):
+        if value:
+            sql += " and %s = ?" % field
+            args.append(value)
+    with _LOCK:
+        cur = _activity().execute(sql + " order by id desc limit ?", args + [max(1, min(limit, 1000))])
+        return [dict(zip([c[0] for c in cur.description], r)) for r in cur.fetchall()]
+
+
+def counts():
+    with _LOCK:
+        return {r[0]: {"calls": r[1], "refused": r[2], "last": r[3]} for r in
+                _activity().execute("select system, count(*), sum(outcome = 'refused'), max(at) from calls group by system")}
+
+
+def clear_activity():
+    with _LOCK:
+        return _activity().execute("delete from calls").rowcount
+
+
+def dumps(v):
+    return json.dumps(v, default=str)

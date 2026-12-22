@@ -6,7 +6,7 @@ whatever a person can do on a page a harness can do over HTTP.
 
 from . import core, rest_area, run_route
 from . import agents, checks, credentials, drivers, fakes, runner, scenario as scn, store, testruns, timeline  # noqa: F401
-from . import a2a_peer, codeeval, datasets, experiments, http_mock, judges, mcp_mock, multi_checks, ordering, otlp, review, setup_actions, state_checks, users  # noqa: F401 — registering routes, checks and setup actions
+from . import a2a_peer, codeeval, datasets, experiments, http_mock, judges, mcp_mock, multi_checks, ordering, otlp, review, setup_actions, state_checks, systems, users  # noqa: F401 — registering routes, checks and setup actions
 from .core import ok, fail
 
 

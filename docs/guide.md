@@ -771,9 +771,50 @@ Both refuse the same things. A permission that is missing is refused in the vend
 
 Use MCP for an agent and the API for an application. One account works at both doors.
 
+### Sign in as a person, from a browser
+
+An application that runs in a person's browser cannot keep a secret. It signs the person in on the system's own page, and calls the system with that person's own rights. To try that:
+
+1. Make a person under **Access**, kind **Person**, with an email and the permissions that person has. The password is shown once, or give one with `password`.
+2. Add a **sign-in app** for the page: the address the person is sent back to, and the origin the page is served from.
+
+```bash
+curl -s -X POST http://localhost:8099/api/systems/accounts \
+  -d '{"system": "salesforce", "kind": "person", "name": "Sales rep", "email": "rep@company0.example", "scopes": ["Opportunity.Read"]}'
+curl -s -X POST http://localhost:8099/api/systems/apps \
+  -d '{"system": "salesforce", "name": "Orders page", "redirectUris": ["https://orders.example.com/signed-in"], "origins": ["https://orders.example.com"]}'
+```
+
+The page then signs the person in with the authorization code and PKCE, as it would with the real system:
+
+- It sends the person to the system's sign-in page (`authorize` in `GET /api/systems`) with `response_type=code`, its `client_id`, its `redirect_uri`, a `state`, and a `code_challenge` with `code_challenge_method=S256`.
+- The person signs in with their email and password. They are sent back with a `code` and the `state`.
+- The page trades the code at the token address, with `grant_type=authorization_code`, the same `client_id` and `redirect_uri`, and its `code_verifier`. The answer is a token for that person.
+
+A code is good once, for two minutes, and only for the app and the address it was asked with. A person's password is never a client secret, and a person cannot sign in with client credentials or Basic.
+
+The system lets the page's origin through, and only it. A browser's `OPTIONS` question is answered with the CORS headers when the origin is one of the system's sign-in apps', and refused with 403 when it is not. Every answer to that origin, the token address included, carries `Access-Control-Allow-Origin`. An answer to any other origin carries none, so the browser keeps it from the page. MCP and the sign-in page are not opened to pages.
+
+The sign-in page and these endpoints are at these addresses under `/systems/<system>`:
+
+| System | Sign-in page | Token |
+|---|---|---|
+| Salesforce | `/services/oauth2/authorize` | `/services/oauth2/token` |
+| SAP S/4HANA | `/oauth/authorize` | `/oauth/token` |
+| ServiceNow | `/oauth_auth.do` | `/oauth_token.do` |
+| Workday | `/ccx/oauth2/company0/authorize` | `/ccx/oauth2/company0/token` |
+| Coupa | `/oauth2/authorize` | `/oauth2/token` |
+| Oracle NetSuite | `/services/rest/auth/oauth2/v1/authorize` | `/services/rest/auth/oauth2/v1/token` |
+| Business Central | `/company0/oauth2/v2.0/authorize` | `/company0/oauth2/v2.0/token` |
+| Databricks | `/oidc/v1/authorize` | `/oidc/v1/token` |
+| Snowflake | `/oauth/authorize` | `/oauth/token-request` |
+| Google BigQuery | `/o/oauth2/v2/auth` | `/token` |
+
+SAP is simulated as if a page could call it directly. A real S/4HANA lets a browser origin through, but passes a person's sign-in on through a server in front of it: SAP's own approuter or the company's API gateway. Point a page at that address in a real company; here it is the system's own.
+
 ### An address with nothing else on it
 
-Set `LLMSIM_SYSTEMS_PORT` to serve the core systems on a port of their own as well. That port has `/systems/…` and `/healthz`, and no console, no `/api` and no models. Open that port, and not LLMSim's, to the agents and applications under test: what can reach SAP there can reach nothing else. In Kubernetes, `deploy/k8s.yaml` serves it as `http://core-systems`.
+Set `LLMSIM_SYSTEMS_PORT` to serve the core systems on a port of their own as well. That port has `/systems/…` and `/healthz`, and no console, no `/api` and no models. Open that port, and not LLMSim's, to the agents and applications under test: what can reach SAP there can reach nothing else. In Kubernetes, `deploy/k8s.yaml` serves it as `http://core-systems`. For applications hosted outside the cluster, and for pages in a browser, `LLMSIM_SYSTEMS_HOST=<host> ./deploy/install.sh` puts that address behind an Ingress as well, with a certificate when `LLMSIM_SYSTEMS_TLS_ISSUER` names a cert-manager issuer.
 
 ### See what it did
 
@@ -786,7 +827,7 @@ Set a system's **State**, or `PUT /api/systems/<system>/fault` with `{"mode": "r
 ### What is simulated and what is not
 
 - Reading, filtering, sorting and paging in each vendor's own syntax, creating and changing records, and the vendors' errors. An address that is not simulated answers as the vendor answers an unknown one.
-- Dates end at 18 December 2026, which is also what each system calls today.
+- Dates end at 18 December 2026, which is also what each system calls today. SAP sales orders also have a requested delivery date, some of them after that day.
 - SQL is read-only and runs on SQLite. The common functions of each warehouse work; one that does not is refused with its name.
 - Payroll results, stock and the warehouses cannot be changed.
 - It was written from what the vendors publish and was not compared with a live tenant.
@@ -1041,8 +1082,10 @@ The mocks themselves are served under a run: `/run/<run>/agent/<name>/mcp/<id>`,
 | `GET /api/systems/<system>/records/<object>` | Its records. Query `search`, `limit`, `offset`. |
 | `POST /api/systems/<system>/reset` | Put its first records back |
 | `PUT /api/systems/<system>/fault` | Set its state. Body `{mode, times?}`. |
-| `GET` `POST /api/systems/accounts` | The accounts; make one. Body `{system, name, scopes}`. |
+| `GET` `POST /api/systems/accounts` | The accounts; make one. Body `{system, name, scopes}`, or `{system, kind: "person", name, email, password?, scopes}` for a person. |
 | `PUT` `DELETE /api/systems/accounts/<id>` | Change one, body `{scopes?, active?, name?, newSecret?}`, or remove it |
+| `GET` `POST /api/systems/apps` | Sign-in apps; make one. Body `{system, name, redirectUris, origins}`. Query `system`. |
+| `PUT` `PATCH` `DELETE /api/systems/apps/<id>` | Change one, body `{name?, redirectUris?, origins?}`, or remove it |
 | `GET` `DELETE /api/systems/activity` | What was asked, or clear it. Query `system`, `account`, `outcome`, `since`, `limit`. |
 
 The systems themselves are served at `/systems/<system>/…`, and as MCP at `/systems/<system>/mcp`. They take their own accounts and never the console's sign-in.

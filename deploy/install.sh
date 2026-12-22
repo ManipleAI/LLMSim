@@ -5,6 +5,11 @@
 #
 # On k3d rather than k3s: K3D_CLUSTER=<name> NAMESPACE=... ./deploy/install.sh
 #
+# The simulated core systems on an address outside the cluster, for applications
+# hosted elsewhere and for pages in a person's browser:
+#   LLMSIM_SYSTEMS_HOST=core-systems.example.com [LLMSIM_SYSTEMS_TLS_ISSUER=letsencrypt-prod] ./deploy/install.sh
+# Only /systems/… and /healthz answer there: the console and the models stay inside.
+#
 # What LLMSim writes for itself (keys, routing, your rules,
 # runs) lives on the volume llmsim-data, so installing again, a new image or a
 # restarted pod keeps it. An LLMSim installed before that volume existed kept
@@ -96,6 +101,37 @@ kubectl -n "$NS" apply -f "$HERE/deploy/k8s.yaml" \
 kubectl -n "$NS" create configmap llmsim-script \
   --from-file=responses.json="$HERE/responses.json" \
   --dry-run=client -o yaml | kubectl apply -f -
+# An address of their own outside the cluster, when one is asked for. Without
+# LLMSIM_SYSTEMS_HOST nothing is applied, and an Ingress made by an earlier run
+# is left as it is.
+if [ -n "${LLMSIM_SYSTEMS_HOST:-}" ]; then
+  TLS=
+  ANNOT=
+  if [ -n "${LLMSIM_SYSTEMS_TLS_ISSUER:-}" ]; then
+    ANNOT="cert-manager.io/cluster-issuer: ${LLMSIM_SYSTEMS_TLS_ISSUER}"
+    TLS="  tls:
+    - hosts: [\"${LLMSIM_SYSTEMS_HOST}\"]
+      secretName: core-systems-tls"
+  fi
+  kubectl -n "$NS" apply -f - <<YAML
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: core-systems
+  annotations:
+    ${ANNOT:-llmsim/serves: core-systems}
+spec:
+${TLS}
+  rules:
+    - host: "${LLMSIM_SYSTEMS_HOST}"
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend: { service: { name: core-systems, port: { number: 80 } } }
+YAML
+fi
+
 kubectl -n "$NS" rollout restart deploy/llmsim
 kubectl -n "$NS" rollout status deploy/llmsim --timeout=3m
 
@@ -104,3 +140,4 @@ echo "LLMSim is at http://llmsim.$NS.svc:8099  (its state: the volume llmsim-dat
 echo "  anthropic  http://llmsim.$NS.svc:8099/anthropic"
 echo "  openai     http://llmsim.$NS.svc:8099/openai/v1"
 echo "  deepseek   http://llmsim.$NS.svc:8099/deepseek/v1"
+echo "  systems    http://core-systems.$NS.svc/systems/<system>/${LLMSIM_SYSTEMS_HOST:+  and  ${LLMSIM_SYSTEMS_TLS_ISSUER:+https}${LLMSIM_SYSTEMS_TLS_ISSUER:-http}://$LLMSIM_SYSTEMS_HOST/systems/<system>/}"

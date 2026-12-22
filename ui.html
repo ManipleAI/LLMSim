@@ -1071,10 +1071,11 @@
     </div>
   </section>
   <section class="view" id="v-sysaccess" hidden>
-    <div class="head"><div><h1>Access</h1><p>Accounts agents sign in with. Each works on one system.</p></div></div>
+    <div class="head"><div><h1>Access</h1><p>Accounts agents, applications and people sign in with. Each works on one system.</p></div></div>
     <div class="body">
       <div class="card"><h2>New account</h2><div id="sa-form"></div></div>
       <div class="card"><h2>Accounts</h2><div id="sa-list"></div></div>
+      <div class="card"><h2>Sign-in apps</h2><p class="help">Pages that sign a person in from their browser. Their origins are let through by the system.</p><div id="sp-form"></div><div id="sp-list"></div></div>
     </div>
   </section>
   <section class="view" id="v-sysactivity" hidden>
@@ -1959,14 +1960,18 @@ async function saLoad() {
   if (!SY.systems.length) { const r = await REST("GET", "/api/systems"); if (!r.ok) return; SY.systems = r.body.systems; }
   SY.newSystem = SY.newSystem || SY.systems[0].id;
   saForm();
+  spForm();
   await saList();
+  await spList();
 }
 function saForm() {
   const x = SY.systems.find((y) => y.id === SY.newSystem);
   document.getElementById("sa-form").innerHTML = `
     <div class="frow">
-      <div><label for="sa-system">System</label><select id="sa-system" onchange="SY.newSystem = this.value; SY.made = null; saForm()">${SY.systems.map((y) => `<option value="${y.id}" ${y.id === x.id ? "selected" : ""}>${esc(y.name)}</option>`).join("")}</select></div>
-      <div><label for="sa-name">Name</label><input type="text" id="sa-name" maxlength="80" placeholder="Invoice agent"></div>
+      <div><label for="sa-system">System</label><select id="sa-system" onchange="SY.newSystem = this.value; SY.made = null; saForm(); spForm()">${SY.systems.map((y) => `<option value="${y.id}" ${y.id === x.id ? "selected" : ""}>${esc(y.name)}</option>`).join("")}</select></div>
+      <div><label for="sa-kind">Kind</label><select id="sa-kind" onchange="SY.kind = this.value; SY.made = null; saForm()"><option value="client" ${SY.kind !== "person" ? "selected" : ""}>Application</option><option value="person" ${SY.kind === "person" ? "selected" : ""}>Person</option></select></div>
+      <div><label for="sa-name">Name</label><input type="text" id="sa-name" maxlength="80" placeholder="${SY.kind === "person" ? "Sales rep" : "Invoice agent"}"></div>
+      ${SY.kind === "person" ? `<div><label for="sa-email">Email</label><input type="email" id="sa-email" placeholder="rep@company0.example"></div>` : ""}
     </div>
     <label>Permissions</label>
     <div class="pick sy-scopes">${x.scopes.map((p) => `<label><input type="checkbox" value="${esc(p)}"> ${esc(p)}</label>`).join("")}</div>
@@ -1975,6 +1980,11 @@ function saForm() {
 }
 function saMade() {
   const x = SY.systems.find((y) => y.id === SY.made.account.system);
+  if (SY.made.account.kind === "person") return `<div class="sy-secret"><b>Copy the password now. It is not shown again.</b>
+    <dl class="sy-kv" style="margin-top:10px">
+      <dt>Signs in at</dt><dd class="mono">${esc(x.authorize)} ${copyBtn(x.authorize)}</dd>
+      <dt>Email</dt><dd class="mono">${esc(SY.made.account.email)}</dd>
+      <dt>Password</dt><dd class="mono" id="sa-secret">${esc(SY.made.secret)} ${copyBtn(SY.made.secret)}</dd></dl></div>`;
   return `<div class="sy-secret"><b>Copy the secret now. It is not shown again.</b>
     <dl class="sy-kv" style="margin-top:10px">
       <dt>MCP server</dt><dd class="mono">${esc(x.mcp)} ${copyBtn(x.mcp)}</dd>
@@ -1984,7 +1994,9 @@ function saMade() {
 }
 async function saCreate() {
   const scopes = [...document.querySelectorAll("#sa-form .sy-scopes input:checked")].map((b) => b.value);
-  const r = await REST("POST", "/api/systems/accounts", { system: SY.newSystem, name: document.getElementById("sa-name").value, scopes });
+  const person = SY.kind === "person";
+  const r = await REST("POST", "/api/systems/accounts", { system: SY.newSystem, name: document.getElementById("sa-name").value, scopes,
+    kind: person ? "person" : "client", email: person ? document.getElementById("sa-email").value : undefined });
   if (!r.ok) return note("sa-note", said(r.body), true);
   SY.made = r.body;
   saForm(); saList();
@@ -1995,8 +2007,8 @@ async function saList() {
   if (!r.ok) return;
   SY.accounts = r.body.accounts;
   el.innerHTML = !SY.accounts.length ? `<div class="empty"><b>No accounts yet</b>Create one above, then give it to an agent.</div>`
-    : `<div class="sy-wide"><table class="sess-table"><tr><th>Name</th><th>System</th><th>Client id</th><th>Permissions</th><th>State</th><th></th></tr>${[...SY.accounts].reverse().map((a) => `<tr>
-      <td>${esc(a.name)}</td><td>${esc(syName(a.system))}</td><td class="mono">${esc(a.clientId)}</td><td class="ask">${esc(a.scopes.join(", ") || "none")}</td><td>${tagFor(a.active ? "set" : "err", a.active ? "on" : "off")}</td>
+    : `<div class="sy-wide"><table class="sess-table"><tr><th>Name</th><th>System</th><th>Signs in with</th><th>Permissions</th><th>State</th><th></th></tr>${[...SY.accounts].reverse().map((a) => `<tr>
+      <td>${esc(a.name)}${a.kind === "person" ? " " + tagFor("set", "person") : ""}</td><td>${esc(syName(a.system))}</td><td class="mono">${esc(a.kind === "person" ? a.email : a.clientId)}</td><td class="ask">${esc(a.scopes.join(", ") || "none")}</td><td>${tagFor(a.active ? "set" : "err", a.active ? "on" : "off")}</td>
       <td class="act"><button class="btn ghost" onclick="saChange('${esc(a.id)}', { active: ${!a.active} })">${a.active ? "Switch off" : "Switch on"}</button><button class="btn ghost" onclick="saSecret('${esc(a.id)}')">New secret</button><button class="btn ghost" onclick="saDrop('${esc(a.id)}')">Remove</button></td></tr>`).join("")}</table></div>`;
 }
 async function saChange(id, body) {
@@ -2005,6 +2017,37 @@ async function saChange(id, body) {
   saList();
 }
 function saSecret(id) { if (confirm("Make a new secret? The old one stops working now.")) saChange(id, { newSecret: true }); }
+
+// Sign-in apps: public clients a page signs a person in through.
+function spForm() {
+  document.getElementById("sp-form").innerHTML = `
+    <div class="frow">
+      <div><label for="sp-name">Name</label><input type="text" id="sp-name" maxlength="80" placeholder="Orders page"></div>
+      <div><label for="sp-back">Sends the person back to</label><input type="text" id="sp-back" placeholder="https://orders.example.com/signed-in"></div>
+      <div><label for="sp-origin">Page origin</label><input type="text" id="sp-origin" placeholder="https://orders.example.com"></div>
+    </div>
+    <div style="margin:12px 0 18px; display:flex; gap:10px; align-items:center"><button class="btn" onclick="spCreate()">Add sign-in app to ${esc(syName(SY.newSystem))}</button><span id="sp-note" style="font-size:12px"></span></div>`;
+}
+async function spCreate() {
+  const v = (id) => document.getElementById(id).value.trim();
+  const r = await REST("POST", "/api/systems/apps", { system: SY.newSystem, name: v("sp-name"), redirectUris: v("sp-back") ? [v("sp-back")] : [], origins: v("sp-origin") ? [v("sp-origin")] : [] });
+  if (!r.ok) return note("sp-note", said(r.body), true);
+  spForm(); spList();
+}
+async function spList() {
+  const r = await REST("GET", "/api/systems/apps");
+  if (!r.ok) return;
+  const el = document.getElementById("sp-list");
+  el.innerHTML = !r.body.apps.length ? `<div class="empty"><b>No sign-in apps yet</b>Add one for a page that signs people in.</div>`
+    : `<div class="sy-wide"><table class="sess-table"><tr><th>Name</th><th>System</th><th>Client id</th><th>Origins</th><th></th></tr>${[...r.body.apps].reverse().map((a) => `<tr>
+      <td>${esc(a.name)}</td><td>${esc(syName(a.system))}</td><td class="mono">${esc(a.clientId)} ${copyBtn(a.clientId)}</td><td class="ask">${esc(a.origins.join(", ") || "none")}</td>
+      <td class="act"><button class="btn ghost" onclick="spDrop('${esc(a.id)}')">Remove</button></td></tr>`).join("")}</table></div>`;
+}
+async function spDrop(id) {
+  if (!confirm("Remove this sign-in app? Pages using it can no longer sign people in.")) return;
+  await REST("DELETE", "/api/systems/apps/" + id);
+  spList();
+}
 async function saDrop(id) {
   if (!confirm("Remove this account? Agents using it lose access now.")) return;
   await REST("DELETE", "/api/systems/accounts/" + id);

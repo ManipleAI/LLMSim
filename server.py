@@ -5880,8 +5880,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def kit_route(self, method, path, raw):
         """A protocol route of the test kit (a mock tool server, a stub agent, a trace
-        collector). Served by the kit, which is given the handler to answer through."""
-        if self.foreign_origin():
+        collector). Served by the kit, which is given the handler to answer through.
+
+        A simulated system's own REST interface is the exception to the other-site rule: a page on
+        another origin calling it is what a sign-in app is registered for, and it is the system's
+        CORS answer, made from that registration, that the browser goes by. Nothing there is
+        opened with the console's cookie."""
+        if self.foreign_origin() and not (path.startswith("/systems/") and not path.rstrip("/").endswith("/mcp")):
             return self.send_json(403, {"ok": False, "message": "That request came from another site."})
         self.identity = identity_of(self, None)
         try:
@@ -5929,9 +5934,20 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(400, {"ok": False, "message": "The body is not valid JSON."})
         if not self.authorize("PATCH", path):
             return
+        if path.startswith("/api/systems/"):
+            return self.rest_api("PATCH", path, body, urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query))
         if testkit.owns(path):
             return self.kit_route("PATCH", path, json.dumps(body).encode())
         return self.send_json(405, {"error": "PATCH is taken only by a mock backend: " + path})
+
+    def do_OPTIONS(self):
+        # A browser asks before a page on another origin calls a simulated system. Only those
+        # answer it; everywhere else stays as it was, without OPTIONS.
+        self._begin()
+        prefix, path = self.split_path()
+        if path.startswith("/systems/") and testkit.owns(path):
+            return self.kit_route("OPTIONS", path, b"")
+        self.send_error(501, "Unsupported method ('OPTIONS')")
 
     def do_DELETE(self):
         self._begin()
@@ -6969,6 +6985,9 @@ class SystemsHandler(Handler):
 
     def do_DELETE(self):
         self._systems_only(super().do_DELETE)
+
+    def do_OPTIONS(self):
+        self._systems_only(super().do_OPTIONS)
 
 
 def main():

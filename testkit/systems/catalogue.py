@@ -1,5 +1,8 @@
 """The ten systems: what each one is called, where it answers and what it holds.
 
+`token` is where an application's server signs in with its client id and secret, and where a page
+trades a person's sign-in code for a token; `authorize` is the system's own sign-in page for a person.
+
 An object is a kind of record. `scope` is what an account is granted, as Object.Read or
 Object.Write, and `tool` is the word an agent's tools use for it. `write` says whether the
 system takes changes to it; payroll, stock and the warehouses do not.
@@ -12,7 +15,7 @@ def _o(tool, key, scope, about, write=False, required=(), also=(), shown=None):
 
 SYSTEMS = {
     "salesforce": {
-        "name": "Salesforce", "kind": "CRM", "api": "REST API v66.0 and SOQL", "base": "", "token": "/services/oauth2/token", "signin": ["oauth"],
+        "name": "Salesforce", "kind": "CRM", "api": "REST API v66.0 and SOQL", "base": "", "token": "/services/oauth2/token", "authorize": "/services/oauth2/authorize", "signin": ["oauth"],
         "try": "/services/data/v66.0/query?q=SELECT Name, Amount FROM Opportunity LIMIT 5",
         "objects": {
             "Account": _o("account", "Id", "Account", "Customer companies", True, ["Name"], ["Customer"]),
@@ -22,7 +25,7 @@ SYSTEMS = {
             "Lead": _o("lead", "Id", "Lead", "Leads", True, ["Company"]),
             "User": _o("user", "Id", "User", "Salesforce users")}},
     "sap": {
-        "name": "SAP S/4HANA", "kind": "ERP", "api": "OData v2 services", "base": "/sap/opu/odata/sap", "token": "/oauth/token", "signin": ["oauth", "basic", "apikey"],
+        "name": "SAP S/4HANA", "kind": "ERP", "api": "OData v2 services", "base": "/sap/opu/odata/sap", "token": "/oauth/token", "authorize": "/oauth/authorize", "signin": ["oauth", "basic", "apikey"],
         "try": "/sap/opu/odata/sap/API_PURCHASEORDER_PROCESS_SRV/A_PurchaseOrder?$top=5&$format=json",
         "services": {"API_BUSINESS_PARTNER": ["A_BusinessPartner"], "API_SALES_ORDER_SRV": ["A_SalesOrder", "A_SalesOrderItem"],
                      "API_PURCHASEORDER_PROCESS_SRV": ["A_PurchaseOrder"], "API_SUPPLIERINVOICE_PROCESS_SRV": ["A_SupplierInvoice"], "API_PRODUCT_SRV": ["A_Product"]},
@@ -35,7 +38,7 @@ SYSTEMS = {
                                     ["InvoicingParty", "InvoiceGrossAmount"], ["SupplierInvoice"]),
             "A_Product": _o("product", "Product", "Product", "Materials, prices and stock", also=["Material", "Inventory"])}},
     "servicenow": {
-        "name": "ServiceNow", "kind": "IT service management", "api": "Table API", "base": "/api/now", "token": "/oauth_token.do", "signin": ["oauth", "basic", "apikey"],
+        "name": "ServiceNow", "kind": "IT service management", "api": "Table API", "base": "/api/now", "token": "/oauth_token.do", "authorize": "/oauth_auth.do", "signin": ["oauth", "basic", "apikey"],
         "try": "/api/now/table/incident?sysparm_query=active=true^priority=1&sysparm_limit=5",
         "objects": {
             "incident": _o("incident", "sys_id", "Incident", "Incidents. State 1 new, 2 in progress, 3 on hold, 6 resolved, 7 closed; priority 1 is critical", True, ["short_description"], shown="number"),
@@ -44,7 +47,7 @@ SYSTEMS = {
             "cmdb_ci": _o("service", "sys_id", "Cmdb", "Services in the configuration database", also=["Asset", "Service"], shown="name"),
             "sys_user": _o("user", "sys_id", "User", "ServiceNow users", shown="user_name")}},
     "workday": {
-        "name": "Workday", "kind": "HR", "api": "REST services and report as a service", "base": "/ccx", "token": "/ccx/oauth2/company0/token", "signin": ["oauth", "basic"],
+        "name": "Workday", "kind": "HR", "api": "REST services and report as a service", "base": "/ccx", "token": "/ccx/oauth2/company0/token", "authorize": "/ccx/oauth2/company0/authorize", "signin": ["oauth", "basic"],
         "try": "/ccx/api/staffing/v7/company0/workers?limit=5",
         "objects": {
             "workers": _o("worker", "id", "Worker", "Employees and where they work", also=["Employee", "Staffing"]),
@@ -52,7 +55,7 @@ SYSTEMS = {
             "Payroll_Results": _o("payroll_result", "id", "Payroll", "Payroll results per employee and month"),
             "jobRequisitions": _o("job_requisition", "id", "Recruiting", "Open and filled positions", also=["JobRequisition"])}},
     "coupa": {
-        "name": "Coupa", "kind": "Procurement", "api": "Core REST API", "base": "/api", "token": "/oauth2/token", "signin": ["oauth"],
+        "name": "Coupa", "kind": "Procurement", "api": "Core REST API", "base": "/api", "token": "/oauth2/token", "authorize": "/oauth2/authorize", "signin": ["oauth"],
         "try": "/api/requisitions?status=pending_approval&limit=5",
         "objects": {
             "suppliers": _o("supplier", "id", "Supplier", "Suppliers", True, ["name"]),
@@ -60,7 +63,7 @@ SYSTEMS = {
             "purchase_orders": _o("purchase_order", "id", "PurchaseOrder", "Purchase orders"),
             "invoices": _o("invoice", "id", "Invoice", "Supplier invoices and their approval", True, ["supplier", "total"])}},
     "netsuite": {
-        "name": "Oracle NetSuite", "kind": "ERP", "api": "REST record service and SuiteQL", "base": "/services/rest", "token": "/services/rest/auth/oauth2/v1/token", "signin": ["oauth"],
+        "name": "Oracle NetSuite", "kind": "ERP", "api": "REST record service and SuiteQL", "base": "/services/rest", "token": "/services/rest/auth/oauth2/v1/token", "authorize": "/services/rest/auth/oauth2/v1/authorize", "signin": ["oauth"],
         "try": "/services/rest/record/v1/invoice?limit=5", "sql": "SuiteQL",
         "objects": {
             "customer": _o("customer", "id", "Customer", "Customers of the services subsidiary", True, ["companyname"]),
@@ -68,7 +71,7 @@ SYSTEMS = {
             "vendorbill": _o("vendor_bill", "id", "VendorBill", "Bills from vendors", True, ["vendorname", "total"], ["Bill"]),
             "item": _o("item", "id", "Item", "Services sold and their price")}},
     "businesscentral": {
-        "name": "Dynamics 365 Business Central", "kind": "ERP", "api": "API v2.0, OData v4", "base": "/v2.0/production/api/v2.0", "token": "/company0/oauth2/v2.0/token", "signin": ["oauth"],
+        "name": "Dynamics 365 Business Central", "kind": "ERP", "api": "API v2.0, OData v4", "base": "/v2.0/production/api/v2.0", "token": "/company0/oauth2/v2.0/token", "authorize": "/company0/oauth2/v2.0/authorize", "signin": ["oauth"],
         "try": "/v2.0/production/api/v2.0/companies(00000001-0000-4000-8000-00000000a001)/salesInvoices?$top=5",
         "company": "00000001-0000-4000-8000-00000000a001",
         "objects": {
@@ -77,7 +80,7 @@ SYSTEMS = {
             "salesInvoices": _o("sales_invoice", "id", "SalesInvoice", "Sales invoices of the retail company", True, ["customerName"], ["Invoice"]),
             "purchaseInvoices": _o("purchase_invoice", "id", "PurchaseInvoice", "Purchase invoices of the retail company")}},
     "databricks": {
-        "name": "Databricks", "kind": "Data platform", "api": "SQL Statement Execution and Unity Catalog", "base": "/api", "token": "/oidc/v1/token", "signin": ["oauth", "token"],
+        "name": "Databricks", "kind": "Data platform", "api": "SQL Statement Execution and Unity Catalog", "base": "/api", "token": "/oidc/v1/token", "authorize": "/oidc/v1/authorize", "signin": ["oauth", "token"],
         "try": "/api/2.1/unity-catalog/tables?catalog_name=main&schema_name=sales", "sql": "Databricks SQL", "catalog": "main", "warehouse": "a1b2c3d4e5f60718",
         "objects": {
             "sales.orders": _o("", "order_id", "Sales", "Every sales order since January 2025"),
@@ -86,7 +89,7 @@ SYSTEMS = {
             "sales.products": _o("", "product_id", "Sales", "Products and list prices"),
             "operations.machine_daily": _o("", "machine_id", "Operations", "Uptime, output and faults per machine and day")}},
     "snowflake": {
-        "name": "Snowflake", "kind": "Data platform", "api": "SQL API", "base": "/api/v2", "token": "/oauth/token-request", "signin": ["oauth", "token"],
+        "name": "Snowflake", "kind": "Data platform", "api": "SQL API", "base": "/api/v2", "token": "/oauth/token-request", "authorize": "/oauth/authorize", "signin": ["oauth", "token"],
         "try": "/api/v2/databases/ANALYTICS/schemas", "sql": "Snowflake SQL", "catalog": "ANALYTICS", "warehouse": "REPORTING_WH",
         "objects": {
             "FINANCE.BUDGET": _o("", "MONTH", "Finance", "Budget and actual cost per department and month of 2026", also=["Budget"]),
@@ -94,7 +97,7 @@ SYSTEMS = {
             "CUSTOMER.HEALTH": _o("", "CUSTOMER_ID", "Customer", "Health score and churn risk per customer"),
             "PEOPLE.HEADCOUNT": _o("", "MONTH", "People", "Headcount per department and month")}},
     "bigquery": {
-        "name": "Google BigQuery", "kind": "Data platform", "api": "REST API v2", "base": "/bigquery/v2", "token": "/token", "signin": ["oauth"],
+        "name": "Google BigQuery", "kind": "Data platform", "api": "REST API v2", "base": "/bigquery/v2", "token": "/token", "authorize": "/o/oauth2/v2/auth", "signin": ["oauth"],
         "try": "/bigquery/v2/projects/company0-analytics/datasets", "sql": "GoogleSQL", "catalog": "company0-analytics",
         "objects": {
             "web.sessions_daily": _o("", "day", "Web", "Website sessions per channel and day"),

@@ -127,6 +127,144 @@ def accounts(s):
     check("a secret for a system that does not exist", s.sim.call("GET", "/systems/nope/x")[0] == 404)
 
 
+# -- a person, signing in from a page in their browser -----------------------------------------------
+
+PAGE = "https://orders.apps.example.com"
+BACK = PAGE + "/signed-in"
+FORM = {"Content-Type": "application/x-www-form-urlencoded"}
+
+
+def _challenge(verifier):
+    import hashlib
+    return base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+
+
+def _signin(s, system, app, email, password, verifier, state="s1", back=BACK):
+    """(status, Location): the sign-in form posted the way the system's own page posts it."""
+    auth = {"salesforce": "/services/oauth2/authorize", "servicenow": "/oauth_auth.do", "sap": "/oauth/authorize"}[system]
+    form = urllib.parse.urlencode({"response_type": "code", "client_id": app["clientId"], "redirect_uri": back, "state": state,
+                                   "code_challenge": _challenge(verifier), "code_challenge_method": "S256", "email": email, "password": password})
+    status, got, text = s.sim.call("POST", "/systems/%s%s" % (system, auth), raw=form, headers=FORM)
+    return status, got.get("Location", ""), text
+
+
+def _trade(s, system, app, code, verifier, back=BACK, origin=PAGE):
+    token = {"salesforce": "/services/oauth2/token", "servicenow": "/oauth_token.do", "sap": "/oauth/token"}[system]
+    form = urllib.parse.urlencode({"grant_type": "authorization_code", "code": code, "client_id": app["clientId"], "redirect_uri": back, "code_verifier": verifier})
+    status, got, text = s.sim.call("POST", "/systems/%s%s" % (system, token), raw=form, headers=dict(FORM, Origin=origin))
+    return status, got, json.loads(text or "{}")
+
+
+def people(s):
+    status, out = s.api("POST", "/accounts", {"system": "salesforce", "kind": "person", "name": "Sales rep", "email": "Rep@Company0.example", "scopes": ["Opportunity.Read"]})
+    rep, password = out.get("account", {}), out.get("secret", "")
+    check("a person is made with an email, and a password shown once", status == 200 and rep["kind"] == "person" and rep["email"] == "rep@company0.example"
+          and rep["clientId"] is None and password.startswith("pw_") and password not in json.dumps(s.api("GET", "/accounts")[1]), out)
+    check("a client account says it is one", s.account("salesforce", [])[0]["kind"] == "client")
+    check("a person needs an email", s.api("POST", "/accounts", {"system": "salesforce", "kind": "person", "name": "x", "scopes": []})[0] == 400)
+    check("one email signs in one person per system",
+          s.api("POST", "/accounts", {"system": "salesforce", "kind": "person", "name": "x", "email": "rep@company0.example", "scopes": []})[0] == 400)
+    status, out = s.api("POST", "/accounts", {"system": "servicenow", "kind": "person", "name": "Agent", "email": "agent@company0.example", "password": "a known password", "scopes": ["Incident.Read"]})
+    check("a person can be given a password", status == 200 and out["secret"] == "a known password", out)
+    check("a person's password is not a client secret",
+          s.sim.call("POST", "/systems/salesforce/services/oauth2/token", raw=urllib.parse.urlencode({"grant_type": "client_credentials", "client_id": "", "client_secret": password}), headers=FORM)[0] == 401)
+    check("nor does it open the API with Basic", s.sim.call("GET", "/systems/servicenow/api/now/table/incident",
+          headers={"Authorization": "Basic " + base64.b64encode(b"agent@company0.example:a known password").decode()})[0] == 401)
+
+    status, out = s.api("POST", "/apps", {"system": "salesforce", "name": "Orders page", "redirectUris": [BACK], "origins": [PAGE + "/"]})
+    app = out.get("app", {})
+    check("a sign-in app is made, with no secret", status == 200 and app["clientId"].startswith("salesforce-app-") and app["origins"] == [PAGE] and "secret" not in out, out)
+    check("a sign-in app needs an address to send the person back to", s.api("POST", "/apps", {"system": "salesforce", "name": "x", "origins": [PAGE]})[0] == 400)
+    check("an origin is only scheme and host", s.api("POST", "/apps", {"system": "salesforce", "name": "x", "redirectUris": [BACK], "origins": [PAGE + "/path"]})[0] == 400)
+    check("sign-in apps are listed by system", [a["id"] for a in s.api("GET", "/apps?system=salesforce")[1]["apps"]] == [app["id"]])
+    listing = {x["id"]: x for x in s.api("GET", "")[1]["systems"]}
+    check("each system says where a person signs in", listing["salesforce"]["authorize"].endswith("/systems/salesforce/services/oauth2/authorize")
+          and listing["bigquery"]["authorize"].endswith("/o/oauth2/v2/auth") and listing["salesforce"]["apps"] == 1, listing["salesforce"])
+
+    v = "a-verifier-long-enough-for-pkce-0123456789abcdef"
+    query = urllib.parse.urlencode({"response_type": "code", "client_id": app["clientId"], "redirect_uri": BACK, "state": "s1",
+                                    "code_challenge": _challenge(v), "code_challenge_method": "S256"})
+    status, got, text = s.sim.call("GET", "/systems/salesforce/services/oauth2/authorize?" + query)
+    check("the sign-in page is the system's own", status == 200 and "Sign in to Salesforce" in text and "Orders page" in text and got["Content-Type"].startswith("text/html")
+          and "Access-Control-Allow-Origin" not in got, (status, text[:200]))
+    status, got, text = s.sim.call("GET", "/systems/salesforce/services/oauth2/authorize?" + query.replace(urllib.parse.quote(BACK, safe=""), urllib.parse.quote("https://elsewhere.example/x", safe="")))
+    check("an address the app was not registered with is refused on the page", status == 400 and "not registered" in text and "Location" not in got, (status, got))
+    status, got, _ = s.sim.call("GET", "/systems/salesforce/services/oauth2/authorize?" + query.replace("code_challenge_method=S256", "code_challenge_method=plain"))
+    check("without PKCE the person is sent back with an error", status == 302 and "error=invalid_request" in got["Location"] and "state=s1" in got["Location"], got)
+    status, got, _ = s.sim.call("GET", "/systems/salesforce/services/oauth2/authorize?" + query.replace("client_id=", "client_id=nope"))
+    check("an unknown app is refused on the page", status == 400)
+    status, where, text = _signin(s, "salesforce", app, "rep@company0.example", "wrong", v)
+    check("a wrong password is refused on the page", status == 401 and "not right" in text and not where, status)
+    status, where, _ = _signin(s, "salesforce", app, "REP@company0.example", password, v)
+    code = urllib.parse.parse_qs(urllib.parse.urlsplit(where).query).get("code", [""])[0]
+    check("the right one sends the person back with a code and the state", status == 302 and where.startswith(BACK + "?") and code and "state=s1" in where, where)
+    status, _, out = _trade(s, "salesforce", app, code, "not-the-verifier")
+    check("a code with the wrong verifier gets no token", status == 400 and out["error"] == "invalid_grant", out)
+    status, where, _ = _signin(s, "salesforce", app, "rep@company0.example", password, v)
+    code = urllib.parse.parse_qs(urllib.parse.urlsplit(where).query)["code"][0]
+    status, got, out = _trade(s, "salesforce", app, code, v)
+    check("the code and its verifier are traded for the person's token", status == 200 and out["access_token"] and out["instance_url"].endswith("/systems/salesforce")
+          and out["scope"] == "Opportunity.Read", out)
+    check("the token answer lets the page read it", got.get("Access-Control-Allow-Origin") == PAGE and got.get("Vary") == "Origin" and "Access-Control-Allow-Credentials" not in got, got)
+    check("a code is good once", _trade(s, "salesforce", app, code, v)[0] == 400)
+    me = {"Authorization": "Bearer " + out["access_token"], "Origin": PAGE}
+    status, got, text = s.sim.call("GET", "/systems/salesforce/services/data/v66.0/query?q=" + urllib.parse.quote("SELECT Name, Amount FROM Opportunity LIMIT 3"), headers=me)
+    check("the page reads what the person may read", status == 200 and json.loads(text)["totalSize"] == 3 and got.get("Access-Control-Allow-Origin") == PAGE, (status, text[:200]))
+    status, got, text = s.sim.call("GET", "/systems/salesforce/services/data/v66.0/query?q=" + urllib.parse.quote("SELECT Name FROM Account LIMIT 3"), headers=me)
+    check("and not what the person may not", status == 403 and got.get("Access-Control-Allow-Origin") == PAGE, (status, text[:200]))
+    seen = s.api("GET", "/activity?system=salesforce&limit=20")[1]["activity"]
+    check("the person's sign-in and calls are written down as theirs", any(a["accountName"] == "Sales rep" and a["via"] == "browser" and "Signed in on the sign-in page" in a["what"] for a in seen)
+          and any(a["accountName"] == "Sales rep" and a["via"] == "browser" and a["object"] == "Opportunity" for a in seen), seen[:4])
+    status, where, _ = _signin(s, "salesforce", app, "rep@company0.example", password, v)
+    code = urllib.parse.parse_qs(urllib.parse.urlsplit(where).query)["code"][0]
+    other = s.api("POST", "/apps", {"system": "salesforce", "name": "Another page", "redirectUris": [BACK], "origins": []})[1]["app"]
+    check("a code given to one app is not traded by another", _trade(s, "salesforce", other, code, v)[0] == 400)
+    status, where, _ = _signin(s, "salesforce", app, "rep@company0.example", password, v)
+    code = urllib.parse.parse_qs(urllib.parse.urlsplit(where).query)["code"][0]
+    check("nor for another address", _trade(s, "salesforce", app, code, v, back=BACK + "/other")[0] == 400)
+
+    asks = {"Origin": PAGE, "Access-Control-Request-Method": "GET", "Access-Control-Request-Headers": "authorization, x-custom"}
+    status, got, _ = s.sim.call("OPTIONS", "/systems/salesforce/services/data/v66.0/query", headers=asks)
+    check("a page on a registered origin is let through when the browser asks first", status == 204 and got.get("Access-Control-Allow-Origin") == PAGE
+          and "GET" in got.get("Access-Control-Allow-Methods", "") and "x-custom" in got.get("Access-Control-Allow-Headers", "") and "Authorization" in got.get("Access-Control-Allow-Headers", ""), got)
+    status, got, text = s.sim.call("OPTIONS", "/systems/salesforce/services/data/v66.0/query", headers=dict(asks, Origin="https://evil.example"))
+    check("a page on any other origin is not", status == 403 and "Access-Control-Allow-Origin" not in got and "evil.example" in text, (status, got))
+    status, got, _ = s.sim.call("GET", "/systems/salesforce/services/data/v66.0/query?q=x", headers={"Authorization": "Bearer " + out["access_token"], "Origin": "https://evil.example"})
+    check("and its calls carry no CORS answer, so its browser keeps the reply from it", "Access-Control-Allow-Origin" not in got, got)
+    check("a registered origin is one system's only", s.sim.call("OPTIONS", "/systems/servicenow/api/now/table/incident", headers=asks)[0] == 403)
+    status, got, _ = s.sim.call("OPTIONS", "/systems/salesforce/services/oauth2/token", headers=dict(asks, **{"Access-Control-Request-Method": "POST"}))
+    check("the token endpoint answers the browser's question too", status == 204 and got.get("Access-Control-Allow-Origin") == PAGE, got)
+    status, got, _ = s.sim.call("POST", "/systems/salesforce/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, {"Origin": PAGE, "Authorization": "Bearer " + out["access_token"]})
+    check("MCP is not opened to pages", "Access-Control-Allow-Origin" not in got, got)
+
+    status, out = s.api("PATCH", "/apps/" + app["id"], {"origins": []})
+    check("an app's origins can be changed", status == 200 and out["app"]["origins"] == [], out)
+    check("and a page on an origin taken away is no longer let through", s.sim.call("OPTIONS", "/systems/salesforce/services/data/v66.0/query", headers=asks)[0] == 403)
+    check("a sign-in app can be removed", s.api("DELETE", "/apps/" + other["id"])[0] == 200 and s.api("DELETE", "/apps/" + other["id"])[0] == 404)
+    s.api("PUT", "/accounts/" + rep["id"], {"active": False})
+    s.api("PATCH", "/apps/" + app["id"], {"origins": [PAGE]})
+    status, where, text = _signin(s, "salesforce", app, "rep@company0.example", password, v)
+    check("a person switched off cannot sign in", status == 401 and "switched off" in text, status)
+
+    # ServiceNow and SAP, the other two a page is most often pointed at.
+    snapp = s.api("POST", "/apps", {"system": "servicenow", "name": "Incidents page", "redirectUris": [BACK], "origins": [PAGE]})[1]["app"]
+    status, where, _ = _signin(s, "servicenow", snapp, "agent@company0.example", "a known password", v)
+    code = urllib.parse.parse_qs(urllib.parse.urlsplit(where).query).get("code", [""])[0]
+    status, _, out = _trade(s, "servicenow", snapp, code, v)
+    status, got, text = s.sim.call("GET", "/systems/servicenow/api/now/table/incident?sysparm_limit=2", headers={"Authorization": "Bearer " + out.get("access_token", ""), "Origin": PAGE})
+    check("servicenow: a person signs in from a page and reads incidents", status == 200 and len(json.loads(text)["result"]) == 2 and got.get("Access-Control-Allow-Origin") == PAGE, (status, text[:200]))
+    sap_person = s.api("POST", "/accounts", {"system": "sap", "kind": "person", "name": "Planner", "email": "planner@company0.example", "password": "planner-pass", "scopes": ["SalesOrder.Read"]})[1]
+    sapapp = s.api("POST", "/apps", {"system": "sap", "name": "Deliveries page", "redirectUris": [BACK], "origins": [PAGE]})[1]["app"]
+    status, where, _ = _signin(s, "sap", sapapp, "planner@company0.example", "planner-pass", v)
+    code = urllib.parse.parse_qs(urllib.parse.urlsplit(where).query).get("code", [""])[0]
+    status, _, out = _trade(s, "sap", sapapp, code, v)
+    status, got, text = s.sim.call("GET", "/systems/sap/sap/opu/odata/sap/API_SALES_ORDER_SRV/A_SalesOrder?$top=2&$format=json",
+                                   headers={"Authorization": "Bearer " + out.get("access_token", ""), "Origin": PAGE})
+    rows = json.loads(text)["d"]["results"] if status == 200 else []
+    check("sap: a person signs in from a page and reads sales orders, each with its requested delivery date",
+          status == 200 and len(rows) == 2 and all(r["RequestedDeliveryDate"].startswith("/Date(") for r in rows) and sap_person["account"]["kind"] == "person", (status, text[:300]))
+
+
 # -- each vendor's shape ---------------------------------------------------------------------------
 
 def salesforce(d, s):
@@ -183,6 +321,8 @@ def sap(d, s):
     st, out = d.get(base + "/API_SALES_ORDER_SRV/A_SalesOrder?$top=1")
     order = out["d"]["results"][0]
     check("sap: a date is /Date(ms)/", order["SalesOrderDate"].startswith("/Date("), order)
+    check("sap: a sales order has a requested delivery date, after it was ordered",
+          order["RequestedDeliveryDate"].startswith("/Date(") and int(order["RequestedDeliveryDate"][6:-2]) > int(order["SalesOrderDate"][6:-2]), order)
     st, out = d.get(base + "/API_SALES_ORDER_SRV/A_SalesOrder('%s')?$expand=to_Item" % order["SalesOrder"])
     items = out["d"]["to_Item"]["results"]
     check("sap: an order's lines add up to its total", st == 200 and abs(sum(float(i["NetAmount"]) for i in items) - float(order["TotalNetAmount"])) < 0.02, out)
@@ -198,7 +338,9 @@ def sap(d, s):
     token = d.call("GET", base + "/API_SALES_ORDER_SRV/", headers={"X-CSRF-Token": "Fetch"})[2].get("X-CSRF-Token")
     st, out, _ = d.call("POST", base + "/API_SALES_ORDER_SRV/A_SalesOrder", body, {"X-CSRF-Token": token or ""})
     check("sap: and with one it is made", st == 201 and out["d"]["SalesOrder"] == "0000005100" and out["d"]["OverallSDProcessStatus"] == "A", out)
-    check("sap: $metadata is XML", "<EntityType Name=\"A_SalesOrderType\">" in d.get(base + "/API_SALES_ORDER_SRV/$metadata")[1])
+    meta = d.get(base + "/API_SALES_ORDER_SRV/$metadata")[1]
+    check("sap: $metadata is XML", "<EntityType Name=\"A_SalesOrderType\">" in meta)
+    check("sap: $metadata types the delivery date as a date", '<Property Name="RequestedDeliveryDate" Type="Edm.DateTime"/>' in meta, meta[:300])
     st, out = d.get(base + "/API_SALES_ORDER_SRV/A_SalesOrder?$filter=Nope eq 1")
     check("sap: an unknown property is said in SAP's shape", st == 400 and "Nope" in out["error"]["message"]["value"], out)
     check("sap: an unknown service is not found", d.get(base + "/API_NOPE/X")[0] == 404)
@@ -412,7 +554,7 @@ def operating(doors, s):
     check("fault: an unknown one is refused", s.api("PUT", "/servicenow/fault", {"mode": "explode"})[0] == 400)
     st, out = s.api("GET", "/activity?system=servicenow&limit=1000")
     kinds = {a["outcome"] for a in out["activity"]}
-    check("activity: what was asked, by whom and how it ended", {"ok", "refused", "fault"} <= kinds and {a["via"] for a in out["activity"]} == {"rest", "mcp"} and any(a["accountName"] == "Agent" and a["object"] == "incident" for a in out["activity"]), kinds)
+    check("activity: what was asked, by whom and how it ended", {"ok", "refused", "fault"} <= kinds and {"rest", "mcp"} <= {a["via"] for a in out["activity"]} <= {"rest", "mcp", "browser"} and any(a["accountName"] == "Agent" and a["object"] == "incident" for a in out["activity"]), kinds)
     few = s.door("workday", ["Worker.Read"])
     few.tool("search", record="payroll_result")
     st, out = s.api("GET", "/activity?account=%s&outcome=refused" % few.account["id"])
@@ -481,6 +623,10 @@ def address_of_their_own():
         check("own address: applications reach the same system's API", read[0] == 200, read)
         check("own address: an account is still asked for", alone.call("GET", "/systems/coupa/api/suppliers")[0] == 401)
         check("own address: it says it is up", alone.call("GET", "/healthz")[0] == 200)
+        s.api("POST", "/apps", {"system": "sap", "name": "A page", "redirectUris": [BACK], "origins": [PAGE]})
+        got = alone.call("OPTIONS", "/systems/sap/sap/opu/odata/sap/API_SALES_ORDER_SRV/A_SalesOrder", headers={"Origin": PAGE, "Access-Control-Request-Method": "GET"})
+        check("own address: a registered page's browser is answered", got[0] == 204 and got[1].get("Access-Control-Allow-Origin") == PAGE, got)
+        check("own address: OPTIONS elsewhere is still not there", alone.call("OPTIONS", "/api/systems")[0] == 404)
         closed = [("GET", "/"), ("GET", "/ui"), ("GET", "/guide"), ("GET", "/api/systems"), ("POST", "/api/systems/accounts"), ("PUT", "/api/systems/sap/fault"), ("GET", "/api/ui/state"),
                   ("POST", kit.CHAT), ("DELETE", "/api/systems/activity"), ("PATCH", "/api/ui/config"), ("POST", "/healthz"), ("GET", "/systems")]
         got = [(m, p, alone.call(m, p, {} if m != "GET" else None)[0]) for m, p in closed]
@@ -498,6 +644,7 @@ def main():
         try:
             s = Systems(sim)
             accounts(s)
+            people(s)
             doors = everything(s, s.api("GET", "")[1]["systems"])
             for fn in (salesforce, sap, servicenow, workday, coupa, netsuite, businesscentral):
                 fn(doors[fn.__name__], s)

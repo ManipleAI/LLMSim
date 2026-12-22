@@ -186,7 +186,7 @@ def case_every_console_screen_can_be_reached_and_none_is_a_dead_end(sim):
     assert len(linked) == len(set(linked)), "a screen is in the navigation twice: %s" % linked
     assert linked[0] == "overview", "the console does not open on Home"
     spaces = re.findall(r'<div class="navspace" data-space="(\w+)"', page)
-    assert spaces == ["simulate", "test", "settings"], spaces
+    assert spaces == ["simulate", "test", "systems", "settings"], spaces
     assert re.findall(r'<button data-space="(\w+)" onclick="openSpace', page) == spaces, "a space has no button, or a button no space"
     for space in spaces:
         body = page.split('<div class="navspace" data-space="%s"' % space)[1].split('<div class="navspace"')[0].split("</nav>")[0]

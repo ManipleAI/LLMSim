@@ -411,6 +411,10 @@ change, ask a question in [Discussions](https://github.com/ManipleAI/LLMSim/disc
 a pull request with a test that shows it working. Issues labelled
 [`good first issue`](https://github.com/ManipleAI/LLMSim/labels/good%20first%20issue) are a good way in.
 
+## Trademarks
+
+Product and company names that LLMSim imitates, such as OpenAI, Anthropic, Salesforce and SAP, belong to their owners and are used only to say which interface is simulated. LLMSim is not affiliated with, endorsed by or sponsored by any of them.
+
 ## License
 
 [MIT](LICENSE)

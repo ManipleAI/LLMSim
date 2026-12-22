@@ -42,8 +42,12 @@ spec:
             # Keys, routing, rules and runs: on the volume, so a restart
             # or a new image keeps them.
             - { name: LLMSIM_DATA, value: /data }
+            # The core systems on a port with nothing else on it: the one to
+            # open to agents and applications.
+            - { name: LLMSIM_SYSTEMS_PORT, value: "8100" }
           ports:
             - { name: http, containerPort: 8099 }
+            - { name: systems, containerPort: 8100 }
           readinessProbe:
             httpGet: { path: /healthz, port: http }
             initialDelaySeconds: 2
@@ -68,3 +72,14 @@ spec:
   selector: { app: llmsim }
   ports:
     - { name: http, port: 8099, targetPort: http }
+---
+# The simulated core systems alone, under a name of their own:
+# http://core-systems.<ns>.svc/systems/sap/mcp
+apiVersion: v1
+kind: Service
+metadata:
+  name: core-systems
+spec:
+  selector: { app: llmsim }
+  ports:
+    - { name: http, port: 80, targetPort: systems }

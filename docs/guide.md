@@ -139,9 +139,9 @@ LLMSim sees what crosses the model boundary: the system prompt, the declared too
 
 ## The console
 
-One page at `/ui`, in three spaces, by what you came to do. Every page has an address, such as `/ui#routing` or `/ui#lab/scenarios`, and a bar at the top of every page says where answers come from right now, whether a test is holding that, and whether a recording is on.
+One page at `/ui`, in four spaces, by what you came to do. Every page has an address, such as `/ui#routing` or `/ui#lab/scenarios`, and a bar at the top of every page says where answers come from right now, whether a test is holding that, and whether a recording is on.
 
-**Home** offers the three spaces, and says what answers now.
+**Home** offers the four spaces, and says what answers now.
 
 **Simulate a model**
 
@@ -164,6 +164,14 @@ One page at `/ui`, in three spaces, by what you came to do. Every page has an ad
 | **Test runs**, **Results**, **Experiments** | How it went: sets of scenarios on one agent, each run in full, and a dataset against an agent |
 | **Mock tool servers**, **Mock REST backends**, **Stub agents**, **Agent proxies**, **Tool and peer faults** | What an agent talks to while it runs |
 | **Judges**, **Review queue**, **Variations** | How its work is judged |
+
+**Core systems**
+
+| Page | What it is for |
+|---|---|
+| **Systems** | The ten simulated systems: addresses, records, tools, and the state each is in |
+| **Access** | The accounts agents sign in with, and what each may do |
+| **Activity** | Every call, and what was refused |
 
 **Settings**
 
@@ -724,6 +732,67 @@ bin/llmsim experiment run --dataset refunds --gate    # a dataset, gated against
 - OTLP is read as JSON only. Set `OTEL_EXPORTER_OTLP_PROTOCOL=http/json`.
 - The pytest plugin is tested through its session class, not under pytest.
 
+## Core systems
+
+An agent in a company reads Salesforce, SAP and a data platform, and is only worth trusting if it respects what it was granted there. LLMSim stands in for ten of them, under **Core systems**. They hold the records of one made-up company, Company0, and the same customer and the same order are in each system that would have them, so an answer taken from one can be checked against another.
+
+Salesforce, SAP, ServiceNow, Workday, Coupa, NetSuite, Business Central, Databricks, Snowflake and BigQuery are names of their owners, used here only to say which interface is imitated. LLMSim is not affiliated with, endorsed by or sponsored by any of them. These are simulations for testing: they hold made-up records, make no call to the real services, and are no substitute for them.
+
+| System | Address | Interface | Signs in with |
+|---|---|---|---|
+| Salesforce | `/systems/salesforce` | REST API v66.0 and SOQL | OAuth |
+| SAP S/4HANA | `/systems/sap` | OData v2 services | OAuth, Basic, `APIKey` |
+| ServiceNow | `/systems/servicenow` | Table API, aggregate API | OAuth, Basic, `x-sn-apikey` |
+| Workday | `/systems/workday` | REST services, reports as a service | OAuth, Basic |
+| Coupa | `/systems/coupa` | Core REST API | OAuth |
+| Oracle NetSuite | `/systems/netsuite` | REST record service, SuiteQL | OAuth |
+| Dynamics 365 Business Central | `/systems/businesscentral` | API v2.0, OData v4 | OAuth |
+| Databricks | `/systems/databricks` | SQL Statement Execution, Unity Catalog | OAuth, token |
+| Snowflake | `/systems/snowflake` | SQL API | OAuth, token |
+| Google BigQuery | `/systems/bigquery` | REST API v2 | OAuth |
+
+### Give an agent access
+
+Make an account under **Core systems › Access**, or over HTTP:
+
+```bash
+curl -s -X POST http://localhost:8099/api/systems/accounts \
+  -d '{"system": "sap", "name": "Invoice agent", "scopes": ["Invoice.Read"]}'
+```
+
+The answer holds a client id and a secret, and the secret is shown this once. An account works on one system and has only the permissions it was given. `GET /api/systems` lists every permission there is.
+
+Then use either door:
+
+- **The system's own API.** Exchange the client id and secret for a token at the system's token address, as with the real one, and call it with that token.
+- **MCP.** Point the agent at `/systems/<system>/mcp` and send the secret as a bearer token. Each business system has the same tools (describe, search, get, summarize, create, update), and Salesforce, NetSuite and the data platforms have a query tool.
+
+Both refuse the same things. A permission that is missing is refused in the vendor's own shape over the API, and named in a tool's answer over MCP. Taking a permission away, switching an account off or making a new secret counts from the next call.
+
+Use MCP for an agent and the API for an application. One account works at both doors.
+
+### An address with nothing else on it
+
+Set `LLMSIM_SYSTEMS_PORT` to serve the core systems on a port of their own as well. That port has `/systems/…` and `/healthz`, and no console, no `/api` and no models. Open that port, and not LLMSim's, to the agents and applications under test: what can reach SAP there can reach nothing else. In Kubernetes, `deploy/k8s.yaml` serves it as `http://core-systems`.
+
+### See what it did
+
+**Activity** keeps the last 5,000 calls: the account, what was asked, and whether it was answered or refused. No secret or token is kept. Over HTTP it is `GET /api/systems/activity?system=sap&outcome=refused`.
+
+### When a system has a bad day
+
+Set a system's **State**, or `PUT /api/systems/<system>/fault` with `{"mode": "rate_limit", "times": 2}`. The modes are `slow`, `rate_limit`, `down`, `expired` and `none`. With `times`, the fault ends after that many requests.
+
+### What is simulated and what is not
+
+- Reading, filtering, sorting and paging in each vendor's own syntax, creating and changing records, and the vendors' errors. An address that is not simulated answers as the vendor answers an unknown one.
+- Dates end at 18 December 2026, which is also what each system calls today.
+- SQL is read-only and runs on SQLite. The common functions of each warehouse work; one that does not is refused with its name.
+- Payroll results, stock and the warehouses cannot be changed.
+- It was written from what the vendors publish and was not compared with a live tenant.
+
+**Reset records** puts one system back to its first records. Records, accounts and activity are kept in `systems/` under `LLMSIM_DATA`.
+
 ## API reference
 
 Every route answers JSON. A request body is JSON too, and no `Content-Type` header is required. Once a sign-in is required ([Require a sign-in](#require-a-sign-in)), every `/api/…` route needs the console's cookie or the API key in `X-LLMSim-Key`.
@@ -963,6 +1032,21 @@ The mocks themselves are served under a run: `/run/<run>/agent/<name>/mcp/<id>`,
 | `PUT` `DELETE /api/credentials/<label>` | Store or remove one. The value is never returned. |
 | `GET` `PUT /api/kit` | How many runs and events are kept, and whether every request is recorded |
 
+### Core systems
+
+| Method and path | Does |
+|---|---|
+| `GET /api/systems` | The systems: addresses, permissions, calls and state |
+| `GET /api/systems/<system>` | One of them, with its records, fields, tools and accounts |
+| `GET /api/systems/<system>/records/<object>` | Its records. Query `search`, `limit`, `offset`. |
+| `POST /api/systems/<system>/reset` | Put its first records back |
+| `PUT /api/systems/<system>/fault` | Set its state. Body `{mode, times?}`. |
+| `GET` `POST /api/systems/accounts` | The accounts; make one. Body `{system, name, scopes}`. |
+| `PUT` `DELETE /api/systems/accounts/<id>` | Change one, body `{scopes?, active?, name?, newSecret?}`, or remove it |
+| `GET` `DELETE /api/systems/activity` | What was asked, or clear it. Query `system`, `account`, `outcome`, `since`, `limit`. |
+
+The systems themselves are served at `/systems/<system>/…`, and as MCP at `/systems/<system>/mcp`. They take their own accounts and never the console's sign-in.
+
 ### The console's own routes
 
 The console uses a few routes of its own under `/api/ui/`: the state it polls, saving the routing, running the functional tests and the chat box. They follow the console and can change with it. A script should use the routes above.
@@ -989,6 +1073,9 @@ Set these in the environment before starting `server.py`.
 | `LLMSIM_ANTHROPIC_UPSTREAM`, `LLMSIM_ANTHROPIC_UPSTREAM_AUTH` | Anthropic's API, `api_key` | Its base URL, and `bearer` for a gateway's token |
 | `LLMSIM_RUNS_DB` | `llmsim.runs.db` | Where the test kit keeps runs |
 | `LLMSIM_CREDENTIALS` | `llmsim.credentials.json` | Where the test kit keeps credentials |
+| `LLMSIM_SYSTEMS` | `systems/` | Where the core systems keep their records and activity |
+| `LLMSIM_SYSTEMS_PORT` | none | A port that serves the core systems and nothing else |
+| `LLMSIM_SLOW_SECONDS` | `8` | How long a core system set to slow takes to answer |
 | `LLMSIM_EVALUATORS` | `evaluators/` | Where code evaluators are read from |
 | `LLMSIM_ALLOW_PROCESS` | off | Allow the `process` driver |
 | `LLMSIM_LOG_SIZE` | `300` | How many requests the live tail keeps |

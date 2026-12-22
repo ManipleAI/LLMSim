@@ -1,0 +1,519 @@
+"""Core systems: the ten simulated enterprise systems, over both doors.
+
+What is checked is what an agent platform relies on: each vendor's own shapes, that an account
+sees only what it was granted however it asks, that both doors agree, and that what was asked is
+written down without a secret in it.
+
+    python3 tests/test_core_systems.py
+"""
+
+import base64
+import json
+import os
+import stat
+import sys
+import tempfile
+import urllib.parse
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import kit  # noqa: E402
+
+PASSED, FAILED = [], []
+ALL = ("salesforce", "sap", "servicenow", "workday", "coupa", "netsuite", "businesscentral", "databricks", "snowflake", "bigquery")
+BC = "/v2.0/production/api/v2.0/companies(00000001-0000-4000-8000-00000000a001)"
+
+
+def check(name, good, detail=""):
+    (PASSED if good else FAILED).append(name)
+    print("  %s  %s%s" % ("ok  " if good else "FAIL", name, "" if good else "\n        " + str(detail)[:500]))
+
+
+def q(text):
+    return urllib.parse.quote(text, safe="/?&=$(),'")
+
+
+class Systems:
+    def __init__(self, sim):
+        self.sim, self.secrets = sim, {}
+
+    def api(self, method, path, body=None):
+        status, _, text = self.sim.call(method, "/api/systems" + path, body)
+        return status, json.loads(text or "{}")
+
+    def account(self, system, scopes, name="Agent"):
+        status, out = self.api("POST", "/accounts", {"system": system, "name": name, "scopes": scopes})
+        assert status == 200, out
+        self.secrets[out["account"]["id"]] = out["secret"]
+        return out["account"], out["secret"]
+
+    def token(self, system, account, secret):
+        path = {"salesforce": "/services/oauth2/token", "sap": "/oauth/token", "servicenow": "/oauth_token.do", "workday": "/ccx/oauth2/company0/token", "coupa": "/oauth2/token",
+                "netsuite": "/services/rest/auth/oauth2/v1/token", "businesscentral": "/company0/oauth2/v2.0/token", "databricks": "/oidc/v1/token", "snowflake": "/oauth/token-request", "bigquery": "/token"}[system]
+        form = urllib.parse.urlencode({"grant_type": "client_credentials", "client_id": account["clientId"], "client_secret": secret})
+        status, _, text = self.sim.call("POST", "/systems/%s%s" % (system, path), raw=form, headers={"Content-Type": "application/x-www-form-urlencoded"})
+        return status, json.loads(text)
+
+    def door(self, system, scopes):
+        a, secret = self.account(system, scopes)
+        status, out = self.token(system, a, secret)
+        assert status == 200, out
+        return Door(self.sim, system, out["access_token"], a, secret)
+
+
+class Door:
+    def __init__(self, sim, system, token, account, secret):
+        self.sim, self.system, self.token, self.account, self.secret = sim, system, token, account, secret
+
+    def call(self, method, path, body=None, headers=None):
+        status, got, text = self.sim.call(method, "/systems/%s%s" % (self.system, q(path)), body, dict({"Authorization": "Bearer " + self.token}, **(headers or {})))
+        try:
+            return status, json.loads(text) if text else None, got
+        except ValueError:
+            return status, text, got
+
+    def get(self, path, **k):
+        return self.call("GET", path, **k)[:2]
+
+    def tool(self, verb, **args):
+        status, _, text = self.sim.call("POST", "/systems/%s/mcp" % self.system, {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "%s_%s" % (self.system, verb), "arguments": args}},
+                                        {"Authorization": "Bearer " + self.secret, "Accept": "application/json, text/event-stream"})
+        out = json.loads(text)["result"]
+        return out["isError"], out.get("structuredContent") or out["content"][0]["text"]
+
+
+def everything(s, listing):
+    return {x["id"]: s.door(x["id"], x["scopes"]) for x in listing}
+
+
+# -- the list, accounts and signing in ------------------------------------------------------------
+
+def accounts(s):
+    status, out = s.api("GET", "")
+    check("the ten systems are listed", status == 200 and tuple(x["id"] for x in out["systems"]) == ALL, out)
+    check("each says where it answers", all(x["address"].endswith("/systems/" + x["id"]) and x["mcp"] == x["address"] + "/mcp" for x in out["systems"]))
+    a, secret = s.account("sap", ["SAP.Invoice.Read", "SupplierInvoice.Read", "Customer.Read"])
+    check("a permission is found by its other names and kept once", a["scopes"] == ["Invoice.Read", "BusinessPartner.Read"], a)
+    check("the secret is shown once", secret not in json.dumps(s.api("GET", "/accounts")[1]) and "hash" not in json.dumps(s.api("GET", "/accounts")[1]))
+    status, out = s.api("POST", "/accounts", {"system": "workday", "name": "x", "scopes": ["Payroll.Write"]})
+    check("a permission the system does not have is refused, and the real ones named", status == 400 and "Payroll.Read" in out["message"], out)
+    check("an unknown system is refused", s.api("POST", "/accounts", {"system": "nope", "name": "x"})[0] == 404)
+    check("an account needs a name", s.api("POST", "/accounts", {"system": "sap", "name": " "})[0] == 400)
+    status, out = s.token("sap", a, "wrong")
+    check("a wrong secret gets no token", status == 401 and out["error"] == "invalid_client", out)
+    for system in ALL:
+        b, sec = s.account(system, [])
+        status, out = s.token(system, b, sec)
+        check("%s gives a token for its client credentials" % system, status == 200 and out["access_token"] and out["token_type"] == "Bearer", out)
+    d = s.door("sap", ["Invoice.Read"])
+    other = Door(s.sim, "coupa", d.token, d.account, d.secret)
+    check("a token of one system does not open another", other.get("/api/invoices")[0] == 401)
+    check("nor does its secret, over MCP", s.sim.call("POST", "/systems/coupa/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, {"Authorization": "Bearer " + d.secret})[0] == 401)
+    path = "/sap/opu/odata/sap/API_SUPPLIERINVOICE_PROCESS_SRV/A_SupplierInvoice"
+    basic = "Basic " + base64.b64encode(("%s:%s" % (d.account["clientId"], d.secret)).encode()).decode()
+    check("SAP takes Basic", s.sim.call("GET", "/systems/sap" + path, headers={"Authorization": basic})[0] == 200)
+    check("SAP takes an API key", s.sim.call("GET", "/systems/sap" + path, headers={"APIKey": d.secret})[0] == 200)
+    c = s.door("salesforce", ["Account.Read"])
+    check("Salesforce does not take the secret itself as a token", s.sim.call("GET", "/systems/salesforce/services/data/v66.0/query?q=x", headers={"Authorization": "Bearer " + c.secret})[0] == 401)
+    s.api("PUT", "/accounts/" + d.account["id"], {"active": False})
+    check("switching an account off ends its tokens at once", d.get(path)[0] == 401)
+    check("and its secret over MCP", s.sim.call("POST", "/systems/sap/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, {"Authorization": "Bearer " + d.secret})[0] == 401)
+    e = s.door("sap", ["Invoice.Read"])
+    status, out = s.api("PUT", "/accounts/" + e.account["id"], {"newSecret": True})
+    check("a new secret replaces the old one", out["secret"] != e.secret and e.get(path)[0] == 401 and s.token("sap", e.account, e.secret)[0] == 401 and s.token("sap", e.account, out["secret"])[0] == 200)
+    f = s.door("sap", ["Invoice.Read"])
+    s.api("PUT", "/accounts/" + f.account["id"], {"scopes": ["PurchaseOrder.Read"]})
+    check("a permission taken away counts on the next call, with the token already held", f.get(path)[0] == 403)
+    check("an account can be removed", s.api("DELETE", "/accounts/" + f.account["id"])[0] == 200 and f.get(path)[0] == 401)
+    check("a secret for a system that does not exist", s.sim.call("GET", "/systems/nope/x")[0] == 404)
+
+
+# -- each vendor's shape ---------------------------------------------------------------------------
+
+def salesforce(d, s):
+    v = "/services/data/v66.0"
+
+    def soql(text):
+        return _soql(d, text)
+    st, out = soql("SELECT Id, Name, Amount, Account.Name FROM Opportunity WHERE IsClosed = false AND Amount > 50000 ORDER BY Amount DESC LIMIT 5")
+    rec = out["records"][0]
+    check("salesforce: SOQL with a parent field, a filter and an order", st == 200 and out["totalSize"] == 5 and out["done"] and rec["attributes"]["type"] == "Opportunity" and rec["Account"]["Name"]
+          and [r["Amount"] for r in out["records"]] == sorted([r["Amount"] for r in out["records"]], reverse=True), out)
+    st, out = soql("SELECT COUNT() FROM Account")
+    check("salesforce: COUNT()", out == {"totalSize": 12, "done": True, "records": []}, out)
+    st, out = soql("SELECT StageName, COUNT(Id) n, SUM(Amount) FROM Opportunity GROUP BY StageName ORDER BY COUNT(Id) DESC")
+    check("salesforce: an aggregate names its unnamed column expr0", st == 200 and set(out["records"][0]) == {"attributes", "StageName", "n", "expr0"} and sum(r["n"] for r in out["records"]) == 60, out)
+    st, out = soql("SELECT Name FROM Account WHERE Name LIKE 'Company7%' AND BillingCountry IN ('GB','DE')")
+    check("salesforce: LIKE and IN", [r["Name"] for r in out["records"]] == ["Company7"], out)
+    st, out = soql("SELECT Id FROM Opportunity WHERE CloseDate = THIS_QUARTER")
+    st2, wide = soql("SELECT Id FROM Opportunity WHERE CloseDate = THIS_YEAR")
+    st3, days = soql("SELECT Id FROM Opportunity WHERE CloseDate = LAST_N_DAYS:30 AND IsClosed = true")
+    check("salesforce: date literals", st == st2 == st3 == 200 and 0 < out["totalSize"] < wide["totalSize"] and days["totalSize"] > 0, (out, wide, days))
+    st, out = soql("SELECT Nope FROM Account")
+    check("salesforce: an unknown field is INVALID_FIELD", st == 400 and out[0]["errorCode"] == "INVALID_FIELD", out)
+    check("salesforce: an unknown object is INVALID_TYPE", soql("SELECT Id FROM Nope")[1][0]["errorCode"] == "INVALID_TYPE")
+    check("salesforce: what is not a query is MALFORMED_QUERY", soql("DELETE FROM Account")[1][0]["errorCode"] == "MALFORMED_QUERY")
+    st, out = soql("SELECT Name FROM Account WHERE Name = 'O\\'Brien'")
+    check("salesforce: an escaped quote is a quote", st == 200 and out["totalSize"] == 0, out)
+    st, out, _ = d.call("POST", v + "/sobjects/Case", {"Subject": "Made by a test", "Priority": "High"})
+    st2, got = d.get(v + "/sobjects/Case/" + out["id"])
+    check("salesforce: a record is created and read back", st == 201 and out["success"] and got["Subject"] == "Made by a test" and got["Status"] == "New" and got["IsClosed"] is False and len(out["id"]) == 18, (out, got))
+    st, body, _ = d.call("PATCH", v + "/sobjects/Case/" + out["id"], {"Status": "Closed"})
+    check("salesforce: an update answers 204 with nothing", st == 204 and body is None and d.get(v + "/sobjects/Case/" + out["id"])[1]["Status"] == "Closed")
+    check("salesforce: and a delete", d.call("DELETE", v + "/sobjects/Case/" + out["id"])[0] == 204 and d.get(v + "/sobjects/Case/" + out["id"])[0] == 404)
+    st, out, _ = d.call("POST", v + "/sobjects/Opportunity", {"Name": "x"})
+    check("salesforce: a missing field is REQUIRED_FIELD_MISSING", st == 400 and out[0]["errorCode"] == "REQUIRED_FIELD_MISSING", out)
+    check("salesforce: describe", any(f["name"] == "Amount" for f in d.get(v + "/sobjects/Opportunity/describe")[1]["fields"]))
+    few = s.door("salesforce", ["Opportunity.Read"])
+    st, out = _soql(few, "SELECT Name, Account.Name FROM Opportunity")
+    check("salesforce: a parent's field needs the parent's permission", st == 403 and out[0]["errorCode"] == "INSUFFICIENT_ACCESS", out)
+    check("salesforce: so does a subquery", _soql(few, "SELECT Id FROM Opportunity WHERE AccountId IN (SELECT Id FROM Account)")[0] in (400, 403))
+
+
+def _soql(d, text):
+    st, _, body = d.sim.call("GET", "/systems/salesforce/services/data/v66.0/query?q=" + urllib.parse.quote(text, safe=""), headers={"Authorization": "Bearer " + d.token})
+    return st, json.loads(body)
+
+
+def sap(d, s):
+    base = "/sap/opu/odata/sap"
+    st, out = d.get(base + "/API_PURCHASEORDER_PROCESS_SRV/A_PurchaseOrder?$filter=Supplier eq '2000001' and NetAmount gt 100.00M&$orderby=NetAmount desc&$top=2&$inlinecount=allpages&$select=PurchaseOrder,NetAmount")
+    rows = out["d"]["results"]
+    check("sap: an OData v2 list with a filter, an order and a count", st == 200 and len(rows) == 2 and int(out["d"]["__count"]) >= 2 and set(rows[0]) == {"__metadata", "PurchaseOrder", "NetAmount"} and isinstance(rows[0]["NetAmount"], str)
+          and float(rows[0]["NetAmount"]) >= float(rows[1]["NetAmount"]), out)
+    st, out = d.get(base + "/API_SALES_ORDER_SRV/A_SalesOrder?$top=1")
+    order = out["d"]["results"][0]
+    check("sap: a date is /Date(ms)/", order["SalesOrderDate"].startswith("/Date("), order)
+    st, out = d.get(base + "/API_SALES_ORDER_SRV/A_SalesOrder('%s')?$expand=to_Item" % order["SalesOrder"])
+    items = out["d"]["to_Item"]["results"]
+    check("sap: an order's lines add up to its total", st == 200 and abs(sum(float(i["NetAmount"]) for i in items) - float(order["TotalNetAmount"])) < 0.02, out)
+    st, text = d.get(base + "/API_SALES_ORDER_SRV/A_SalesOrder/$count")
+    check("sap: $count is a bare number", st == 200 and int(text) == 143, text)
+    st, out = d.get(base + "/API_SALES_ORDER_SRV/A_SalesOrder?$filter=SalesOrderDate ge datetime'2026-12-01T00:00:00'")
+    check("sap: a datetime in a filter", st == 200 and 0 < len(out["d"]["results"]) < 30, out)
+    st, out = d.get(base + "/API_BUSINESS_PARTNER/A_BusinessPartner?$filter=substringof('Enterprise1',BusinessPartnerName) eq true")
+    check("sap: substringof", len(out["d"]["results"]) == 1, out)
+    body = {"SoldToParty": "1000001", "TotalNetAmount": "500.00"}
+    st, out, got = d.call("POST", base + "/API_SALES_ORDER_SRV/A_SalesOrder", body)
+    check("sap: a write without a CSRF token is refused", st == 403 and "CSRF" in out["error"]["message"]["value"], out)
+    token = d.call("GET", base + "/API_SALES_ORDER_SRV/", headers={"X-CSRF-Token": "Fetch"})[2].get("X-CSRF-Token")
+    st, out, _ = d.call("POST", base + "/API_SALES_ORDER_SRV/A_SalesOrder", body, {"X-CSRF-Token": token or ""})
+    check("sap: and with one it is made", st == 201 and out["d"]["SalesOrder"] == "0000005100" and out["d"]["OverallSDProcessStatus"] == "A", out)
+    check("sap: $metadata is XML", "<EntityType Name=\"A_SalesOrderType\">" in d.get(base + "/API_SALES_ORDER_SRV/$metadata")[1])
+    st, out = d.get(base + "/API_SALES_ORDER_SRV/A_SalesOrder?$filter=Nope eq 1")
+    check("sap: an unknown property is said in SAP's shape", st == 400 and "Nope" in out["error"]["message"]["value"], out)
+    check("sap: an unknown service is not found", d.get(base + "/API_NOPE/X")[0] == 404)
+
+
+def servicenow(d, s):
+    st, out, got = d.call("GET", "/api/now/table/incident?sysparm_query=active=true^priority=1^ORDERBYDESCopened_at&sysparm_limit=3&sysparm_fields=number,priority,state")
+    check("servicenow: an encoded query, with the total in a header", st == 200 and len(out["result"]) == 3 and set(out["result"][0]) == {"number", "priority", "state"} and int(got["X-Total-Count"]) >= 3, (out, got))
+    a = len(d.get("/api/now/table/incident?sysparm_query=priority=1")[1]["result"])
+    b = len(d.get("/api/now/table/incident?sysparm_query=priority=2")[1]["result"])
+    both = len(d.get("/api/now/table/incident?sysparm_query=priority=1^ORpriority=2")[1]["result"])
+    check("servicenow: ^OR", both == a + b and a and b, (a, b, both))
+    check("servicenow: LIKE and IN", len(d.get("/api/now/table/incident?sysparm_query=short_descriptionLIKEVPN^stateIN1,2")[1]["result"]) > 0)
+    st, out = d.get("/api/now/table/incident?sysparm_display_value=true&sysparm_limit=1")
+    check("servicenow: display values", " - " in out["result"][0]["priority"], out)
+    st, out, _ = d.call("POST", "/api/now/table/incident", {"short_description": "Made by a test", "priority": "2"})
+    made = out["result"]
+    check("servicenow: an incident gets the next number", st == 201 and made["number"] == "INC0010061" and made["state"] == "1" and len(made["sys_id"]) == 32, made)
+    st, out, _ = d.call("PATCH", "/api/now/table/incident/" + made["sys_id"], {"state": "6"})
+    check("servicenow: an update answers the record", st == 200 and out["result"]["state"] == "6", out)
+    st, out = d.get("/api/now/table/incident/nope")
+    check("servicenow: not found", st == 404 and out["error"]["message"] == "No Record found", out)
+    st, out = d.get("/api/now/stats/incident?sysparm_count=true&sysparm_query=priority=1")
+    check("servicenow: the aggregate API", out["result"]["stats"]["count"] == str(a), out)
+
+
+def workday(d, s):
+    st, out = d.get("/ccx/api/staffing/v7/company0/workers?limit=3")
+    check("workday: workers, with a total", st == 200 and out["total"] == 40 and len(out["data"]) == 3 and out["data"][0]["descriptor"], out)
+    st, out = d.get("/ccx/service/customreport2/company0/ISU_Reports/Payroll_Results?period=2026-11&format=json")
+    check("workday: a report as a service", st == 200 and len(out["Report_Entry"]) > 30 and all(r["period"] == "2026-11" for r in out["Report_Entry"]), str(out)[:200])
+    st, out, _ = d.call("POST", "/ccx/api/absenceManagement/v1/company0/timeOffEntries", {"employeeID": "21009", "startDate": "2027-01-04", "days": 3})
+    check("workday: time off is submitted", st == 201 and out["status"] == "Submitted" and out["id"] == "TO-0021", out)
+    few = s.door("workday", ["Worker.Read"])
+    st, out = few.get("/ccx/service/customreport2/company0/ISU_Reports/Payroll_Results")
+    check("workday: payroll needs its own permission", st == 403 and out["code"] == "S22", out)
+    check("workday: a filter that is not one is refused", d.get("/ccx/api/staffing/v7/company0/workers?nope=1")[0] == 400)
+
+
+def coupa(d, s):
+    st, out = d.get("/api/requisitions?status=pending_approval&total[gt]=100&order_by=total&dir=desc")
+    check("coupa: a bare list, filtered and ordered", st == 200 and isinstance(out, list) and out and all(r["status"] == "pending_approval" for r in out) and out[0]["total"] >= out[-1]["total"], out)
+    st, done, _ = d.call("PUT", "/api/requisitions/%d/approve" % out[0]["id"])
+    check("coupa: a requisition is approved", st == 200 and done["status"] == "approved", done)
+    st, out, _ = d.call("POST", "/api/invoices", {"supplier": "Enterprise2"})
+    check("coupa: what is missing is said by field", st == 400 and "total" in out["errors"], out)
+    few = s.door("coupa", ["Requisition.Read"])
+    check("coupa: reading does not allow approving", few.call("PUT", "/api/requisitions/9001/approve")[0] == 403)
+
+
+def netsuite(d, s):
+    st, out = d.get("/services/rest/record/v1/invoice?limit=2&q=status IS \"Open\" AND total GREATER 100")
+    check("netsuite: a list names records by id and link", st == 200 and out["count"] == 2 and out["hasMore"] and set(out["items"][0]) == {"links", "id"}, out)
+    st, rec = d.get("/services/rest/record/v1/invoice/" + out["items"][0]["id"])
+    check("netsuite: a record by its id", rec["status"] == "Open" and rec["total"] > 100, rec)
+    st, out, _ = d.call("POST", "/services/rest/query/v1/suiteql", {"q": "SELECT status, COUNT(*) AS n, SUM(total) AS total FROM invoice GROUP BY status"})
+    check("netsuite: SuiteQL wants Prefer: transient", st == 400 and "transient" in out["o:errorDetails"][0]["detail"], out)
+    st, out, _ = d.call("POST", "/services/rest/query/v1/suiteql", {"q": "SELECT type, COUNT(*) AS n FROM transaction GROUP BY type ORDER BY type"}, {"Prefer": "transient"})
+    check("netsuite: and counts every kind of transaction", st == 200 and [(i["type"], i["n"]) for i in out["items"]] == [("CustInvc", "40"), ("VendBill", "30")], out)
+    st, out, got = d.call("POST", "/services/rest/record/v1/vendorbill", {"vendorname": "Enterprise2", "total": 10})
+    check("netsuite: a new record's address is in Location", st == 204 and got["Location"].endswith("/vendorbill/6631"), got)
+    few = s.door("netsuite", ["Invoice.Read"])
+    st, out, _ = few.call("POST", "/services/rest/query/v1/suiteql", {"q": "SELECT * FROM transaction"}, {"Prefer": "transient"})
+    check("netsuite: the view over two tables needs both permissions", st == 403, out)
+
+
+def businesscentral(d, s):
+    st, out = d.get(BC + "/salesInvoices?$filter=status eq 'Open' and totalAmountIncludingTax gt 100&$top=3&$count=true")
+    check("business central: an OData v4 list", st == 200 and len(out["value"]) == 3 and out["@odata.count"] >= 3 and out["value"][0]["@odata.etag"], out)
+    st, made, _ = d.call("POST", BC + "/customers", {"displayName": "Made by a test"})
+    check("business central: a customer is created", st == 201 and made["id"], made)
+    check("business central: a change needs If-Match", d.call("PATCH", BC + "/customers(%s)" % made["id"], {"country": "NL"})[0] == 400)
+    st, out, _ = d.call("PATCH", BC + "/customers(%s)" % made["id"], {"country": "NL"}, {"If-Match": made["@odata.etag"]})
+    check("business central: and goes through with the etag", st == 200 and out["country"] == "NL", out)
+    check("business central: another company is not found", d.get(BC.replace("a001", "a002") + "/items")[0] == 404)
+
+
+def warehouses(doors, s):
+    d = doors["databricks"]
+    wh = {"warehouse_id": "a1b2c3d4e5f60718"}
+
+    def dbx(door, sql, **k):
+        st, out, _ = door.call("POST", "/api/2.0/sql/statements", dict(wh, statement=sql, **k))
+        return st, out
+    st, out = dbx(d, "SELECT c.name, ROUND(SUM(o.net_amount), 2) AS revenue FROM main.sales.orders o JOIN main.sales.customers c ON o.customer_id = c.customer_id GROUP BY c.name ORDER BY revenue DESC LIMIT 3")
+    check("databricks: a join over two tables", st == 200 and out["status"]["state"] == "SUCCEEDED" and out["manifest"]["schema"]["columns"][1]["type_name"] == "DOUBLE" and len(out["result"]["data_array"]) == 3, out)
+    check("databricks: the statement can be asked for again", d.get("/api/2.0/sql/statements/" + out["statement_id"])[1]["result"] == out["result"])
+    for name, sql in {
+        "date_trunc": "SELECT date_trunc('month', order_date) AS m, COUNT(*) AS n FROM main.sales.orders GROUP BY 1 ORDER BY 1",
+        "a name of a column right after a comma": "SELECT customer_id, orders.order_id FROM main.sales.orders",
+        "backticks": "SELECT COUNT(*) FROM `main`.`sales`.`orders`",
+        "interval": "SELECT COUNT(*) FROM sales.orders WHERE order_date >= current_date() - INTERVAL 30 DAYS",
+        "date_sub": "SELECT COUNT(*) FROM main.sales.orders WHERE order_date >= date_sub(current_date(), 30)",
+        "date_format": "SELECT date_format(order_date, 'yyyy-MM') AS m, SUM(net_amount) FROM main.sales.orders GROUP BY 1",
+        "a common table expression": "WITH t AS (SELECT customer_id, SUM(net_amount) AS s FROM main.sales.orders GROUP BY customer_id) SELECT * FROM t WHERE s > 0",
+        "a window": "SELECT customer_id, RANK() OVER (ORDER BY SUM(net_amount) DESC) AS r FROM main.sales.orders GROUP BY customer_id",
+        "a cast and year()": "SELECT CAST(SUM(net_amount) AS DECIMAL(18,2)) FROM main.sales.orders WHERE year(order_date) = 2026",
+        "two tables and a comma": "SELECT COUNT(*) FROM main.sales.orders o, main.sales.customers c WHERE o.customer_id = c.customer_id",
+        "show tables": "SHOW TABLES IN main.sales", "describe": "DESCRIBE TABLE main.sales.orders",
+    }.items():
+        st, out = dbx(d, sql)
+        check("databricks: " + name, out["status"]["state"] == "SUCCEEDED" and out["result"]["row_count"] > 0, out)
+    st, out = dbx(d, "SELECT COUNT(*) FROM orders", schema="sales", catalog="main")
+    check("databricks: a bare table name in the schema asked for", out["status"]["state"] == "SUCCEEDED" and out["result"]["data_array"] == [["600"]], out)
+    few = s.door("databricks", ["Sales.Read"])
+    for name, sql in {"plainly": "SELECT * FROM main.operations.machine_daily", "in a join": "SELECT 1 FROM main.sales.orders o JOIN main.operations.machine_daily m ON 1=1", "in a subquery": "SELECT (SELECT MAX(units) FROM main.operations.machine_daily)",
+                      "by its stored name": "SELECT * FROM operations__machine_daily", "in a CTE": "WITH x AS (SELECT * FROM main.operations.machine_daily) SELECT * FROM x"}.items():
+        st, out = dbx(few, sql)
+        check("databricks: a table not granted is refused " + name, out["status"]["state"] == "FAILED" and out["status"]["error"]["error_code"] == "PERMISSION_DENIED", out)
+    check("databricks: and is not in the catalogue shown", [t["full_name"] for t in few.get("/api/2.1/unity-catalog/tables?catalog_name=main&schema_name=operations")[1]["tables"]] == [])
+    for name, sql in {"DROP": "DROP TABLE main.sales.orders", "INSERT": "INSERT INTO main.sales.orders VALUES (1)", "two statements": "SELECT 1; DROP TABLE sales__orders", "a CTE that deletes": "WITH x AS (SELECT 1) DELETE FROM sales__orders",
+                      "PRAGMA": "PRAGMA table_info(x)", "ATTACH": "ATTACH 'x' AS y", "the schema table": "SELECT * FROM sqlite_master", "load_extension": "SELECT load_extension('x')"}.items():
+        st, out = dbx(d, sql)
+        check("databricks: %s is not run" % name, out["status"]["state"] == "FAILED", out)
+    check("databricks: and nothing was lost", dbx(d, "SELECT COUNT(*) FROM main.sales.orders")[1]["result"]["data_array"] == [["600"]])
+    check("databricks: an unknown warehouse", d.call("POST", "/api/2.0/sql/statements", {"warehouse_id": "x", "statement": "SELECT 1"})[0] == 404)
+    again = few.get("/api/2.0/sql/statements/" + dbx(d, "SELECT 1 AS one")[1]["statement_id"])
+    check("databricks: another account's statement is not found", again[0] == 404, again)
+
+    f = doors["snowflake"]
+    for name, sql in {"quoted names": 'SELECT "DEPARTMENT", SUM(ACTUAL_EUR) FROM "ANALYTICS"."FINANCE"."BUDGET" GROUP BY 1', "DATEADD and ::": "SELECT COUNT(*)::NUMBER FROM ANALYTICS.FINANCE.BUDGET WHERE MONTH >= TO_VARCHAR(DATEADD(month, -3, CURRENT_DATE), 'YYYY-MM')",
+                      "ILIKE": "SELECT * FROM CUSTOMER.HEALTH WHERE CUSTOMER_NAME ILIKE '%company7%'"}.items():
+        st, out, _ = f.call("POST", "/api/v2/statements", {"statement": sql, "warehouse": "REPORTING_WH"})
+        check("snowflake: " + name, st == 200 and out["code"] == "090001" and len(out["data"]) > 0 and out["resultSetMetaData"]["rowType"][0]["name"], out)
+    st, out, _ = s.door("snowflake", ["Finance.Read"]).call("POST", "/api/v2/statements", {"statement": "SELECT * FROM ANALYTICS.PEOPLE.HEADCOUNT"})
+    check("snowflake: a table not granted is 422 and 002003", st == 422 and out["code"] == "002003", out)
+    st, out, _ = f.call("POST", "/api/v2/statements", {"statement": "SELEC 1"})
+    check("snowflake: what does not compile says so", st == 422 and out["message"].startswith("SQL compilation error"), out)
+
+    b, root = doors["bigquery"], "/bigquery/v2/projects/company0-analytics"
+    st, out, _ = b.call("POST", root + "/queries", {"query": "SELECT channel, SUM(sessions) AS s FROM `company0-analytics.web.sessions_daily` WHERE day >= DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY) GROUP BY channel ORDER BY s DESC", "useLegacySql": False})
+    check("bigquery: a query with a quoted table and an interval", st == 200 and out["jobComplete"] and out["totalRows"] == "4" and out["rows"][0]["f"][0]["v"], out)
+    st, out = b.get(root + "/datasets/marketing/tables/campaigns")
+    check("bigquery: a table's schema", out["schema"]["fields"][0]["name"] == "campaign_id" and out["numRows"] == "5", out)
+    check("bigquery: another project is refused", b.get("/bigquery/v2/projects/other/datasets")[0] == 403)
+    check("bigquery: an unknown dataset", b.get(root + "/datasets/nope/tables")[0] == 404)
+
+
+# -- MCP ---------------------------------------------------------------------------------------------
+
+def mcp(doors, s):
+    sim = s.sim
+    d = doors["sap"]
+
+    def rpc(body, secret=d.secret, system="sap", **h):
+        st, got, text = sim.call("POST", "/systems/%s/mcp" % system, body, dict({"Authorization": "Bearer " + secret} if secret else {}, **h))
+        return st, got, text
+    st, got, text = rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}, secret=None)
+    check("mcp: without an account it is 401 with a challenge", st == 401 and "Bearer" in got.get("WWW-Authenticate", ""), (st, got))
+    st, got, text = rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}})
+    check("mcp: initialize", json.loads(text)["result"]["protocolVersion"] == "2025-06-18" and json.loads(text)["result"]["serverInfo"]["name"] == "sap", text)
+    check("mcp: a notification is accepted with nothing", rpc({"jsonrpc": "2.0", "method": "notifications/initialized"})[0] == 202)
+    check("mcp: GET is not offered", sim.call("GET", "/systems/sap/mcp")[0] == 405)
+    st, got, text = rpc({"jsonrpc": "2.0", "id": 2, "method": "ping"}, **{"Accept": "text/event-stream"})
+    check("mcp: an event for a client that takes only events", got["Content-Type"] == "text/event-stream" and text.startswith("event: message"))
+    check("mcp: a session token works as well as the secret", rpc({"jsonrpc": "2.0", "id": 1, "method": "ping"}, secret=d.token)[0] == 200)
+    names = []
+    for system in ALL:
+        st, _, text = rpc({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}, doors[system].secret, system)
+        tools = json.loads(text)["result"]["tools"]
+        names += [t["name"] for t in tools]
+        check("mcp: %s lists its tools, each with a schema" % system, st == 200 and 2 <= len(tools) <= 7 and all(t["inputSchema"]["type"] == "object" and t["name"].startswith(system + "_") and t["description"] for t in tools), text[:300])
+    check("mcp: no two systems share a tool name", len(names) == len(set(names)))
+    bad, out = d.tool("describe")
+    check("mcp: describe says what the account may do", not bad and all(r["access"] == "read and write" for r in out["records"] if r["record"] in ("sales_order", "purchase_order")), out)
+    bad, out = d.tool("search", record="supplier_invoice", filters=[{"field": "PaymentBlockingReason", "value": "R"}], order_by="InvoiceGrossAmount desc", limit=3)
+    check("mcp: search", not bad and out["total"] >= 1 and out["records"][0]["PaymentBlockingReason"] == "R", out)
+    bad, total = d.tool("summarize", record="purchase_order", sum="NetAmount")
+    bad2, by = d.tool("summarize", record="purchase_order", sum="NetAmount", group_by="SupplierName")
+    check("mcp: totals, and the same by supplier", not bad and not bad2 and total["count"] == 50 and abs(sum(g["sum_NetAmount"] for g in by["groups"]) - total["sum_NetAmount"]) < 0.1, (total, by))
+    bad, out = d.tool("get", record="purchase_order", id="4500000100")
+    check("mcp: get", not bad and out["PurchaseOrder"] == "4500000100", out)
+    bad, out = d.tool("update", record="purchase_order", id="4500000100", fields={"PurchasingProcessingStatus": "05"})
+    st, rest = d.get("/sap/opu/odata/sap/API_PURCHASEORDER_PROCESS_SRV/A_PurchaseOrder('4500000100')")
+    check("mcp: what a tool changes the REST door shows", not bad and rest["d"]["PurchasingProcessingStatus"] == "05", out)
+    bad, out = d.tool("search", record="purchase_order", filters=[{"field": "Nope", "value": "1"}])
+    check("mcp: a wrong field is answered with the right ones", bad and "PurchaseOrderDate" in out, out)
+    few = s.door("sap", ["Invoice.Read"])
+    bad, out = few.tool("search", record="purchase_order")
+    check("mcp: what is not granted is refused and named", bad and "PurchaseOrder.Read" in out, out)
+    bad, out = few.tool("create", record="supplier_invoice", fields={"InvoicingParty": "2000001", "InvoiceGrossAmount": 5})
+    check("mcp: reading does not allow writing", bad and "Invoice.Write" in out, out)
+    bad, out = few.tool("describe")
+    check("mcp: describe names the permission missing, not the fields", not bad and [r for r in out["records"] if r["record"] == "purchase_order"] == [{"record": "purchase_order", "access": "none", "needs": "PurchaseOrder.Read"}], out)
+    bad, sap = d.tool("summarize", record="sales_order", sum="TotalNetAmount", filters=[{"field": "SalesOrderDate", "op": "<", "value": "2026-12-01"}])
+    bad2, dbx = doors["databricks"].tool("query", sql="SELECT COUNT(*) AS n, ROUND(SUM(net_amount), 2) AS total FROM main.sales.orders WHERE order_date >= '2026-07-01' AND order_date < '2026-12-01'")
+    check("mcp: SAP and Databricks agree on the same orders", not bad and not bad2 and dbx["rows"][0] == {"n": sap["count"], "total": sap["sum_TotalNetAmount"]}, (sap, dbx))
+    bad, sf = doors["salesforce"].tool("query", soql="SELECT COUNT(Id) n FROM Case WHERE IsClosed = false")
+    bad2, snow = doors["snowflake"].tool("query", sql="SELECT SUM(OPEN_CASES) AS N FROM ANALYTICS.CUSTOMER.HEALTH")
+    check("mcp: Salesforce and Snowflake agree on open cases", sf["records"][0]["n"] == snow["rows"][0]["N"], (sf, snow))
+    st, _, text = rpc({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "nope"}})
+    check("mcp: an unknown tool", json.loads(text)["error"]["code"] == -32602)
+
+
+# -- faults, activity, the console's side ----------------------------------------------------------------
+
+def operating(doors, s):
+    path = "/api/now/table/incident?sysparm_limit=1"
+    d = doors["servicenow"]
+    s.api("PUT", "/servicenow/fault", {"mode": "rate_limit", "times": 1})
+    st, out, got = d.call("GET", path)
+    check("fault: too many requests, with Retry-After, the number of times asked", st == 429 and got.get("Retry-After") == "30" and d.get(path)[0] == 200, (st, got))
+    s.api("PUT", "/servicenow/fault", {"mode": "down"})
+    bad, out = d.tool("search", record="incident")
+    check("fault: down, at both doors", d.get(path)[0] == 503 and bad and "unavailable" in out, out)
+    check("fault: only this system", doors["sap"].get("/sap/opu/odata/sap/API_PRODUCT_SRV/A_Product")[0] == 200)
+    s.api("PUT", "/servicenow/fault", {"mode": "expired"})
+    check("fault: an expired session", d.get(path)[0] == 401)
+    s.api("PUT", "/servicenow/fault", {"mode": "none"})
+    check("fault: switched off", d.get(path)[0] == 200)
+    check("fault: an unknown one is refused", s.api("PUT", "/servicenow/fault", {"mode": "explode"})[0] == 400)
+    st, out = s.api("GET", "/activity?system=servicenow&limit=1000")
+    kinds = {a["outcome"] for a in out["activity"]}
+    check("activity: what was asked, by whom and how it ended", {"ok", "refused", "fault"} <= kinds and {a["via"] for a in out["activity"]} == {"rest", "mcp"} and any(a["accountName"] == "Agent" and a["object"] == "incident" for a in out["activity"]), kinds)
+    few = s.door("workday", ["Worker.Read"])
+    few.tool("search", record="payroll_result")
+    st, out = s.api("GET", "/activity?account=%s&outcome=refused" % few.account["id"])
+    check("activity: a refusal names the permission", len(out["activity"]) == 1 and "Payroll.Read" in out["activity"][0]["detail"] and out["activity"][0]["via"] == "mcp", out)
+    everything_kept = json.dumps(s.api("GET", "/activity?limit=1000")[1])
+    check("activity: no secret and no token is in it", not any(sec in everything_kept for sec in s.secrets.values()) and "simtok_" not in everything_kept and "client_secret" not in everything_kept)
+    st, out = s.api("GET", "/sap")
+    check("console: a system's records and tools", st == 200 and len(out["system"]["objects"]) == 6 and len(out["system"]["tools"]) == 6 and out["system"]["objects"][0]["count"] == 20, out)
+    st, out = s.api("GET", "/sap/records/A_BusinessPartner?search=enterprise1")
+    check("console: records are searched", out["total"] == 1 and "Enterprise1" in json.dumps(out["records"]), out)
+    check("console: an unknown record is not found", s.api("GET", "/sap/records/nope")[0] == 404)
+    d.call("POST", "/api/now/table/incident", {"short_description": "to be undone"})
+    s.api("POST", "/servicenow/reset")
+    st, out = s.api("GET", "/servicenow/records/incident")
+    check("console: reset brings the first records back", out["total"] == 60, out["total"])
+    for x in s.api("GET", "")[1]["systems"]:
+        st, _, text = s.sim.call("GET", "/systems/%s%s" % (x["id"], q(x["try"])), headers={"Authorization": "Bearer " + doors[x["id"]].token})
+        check("console: the example shown for %s works" % x["id"], st == 200, text[:300])
+    check("console: activity can be cleared", s.api("DELETE", "/activity")[0] == 200 and s.api("GET", "/activity")[1]["activity"] == [])
+
+
+def kept(sim, s):
+    d = s.door("coupa", ["Supplier.Read", "Supplier.Write"])
+    d.call("POST", "/api/suppliers", {"name": "Kept over a restart"})
+    sim.restart()
+    check("after a restart the account still signs in", s.token("coupa", d.account, d.secret)[0] == 200)
+    st, out = s.api("GET", "/coupa/records/suppliers?search=Kept%20over")
+    check("and the record made is still there", out["total"] == 1, out)
+    for root, _, files in os.walk(sim.workdir):
+        for f in files:
+            p = os.path.join(root, f)
+            if d.secret.encode() in open(p, "rb").read():
+                check("no file holds the secret", False, p)
+                return
+            if "systems" in root and stat.S_IMODE(os.stat(p).st_mode) & 0o077:
+                check("the files are the owner's only", False, p)
+                return
+    check("no file holds the secret, and the files are the owner's only", True)
+
+
+def guarded():
+    sim = kit.Sim(env={"LLMSIM_ADMIN_PASSWORD": "only for this test"})
+    try:
+        sim.start()
+        check("with a sign-in, the console's side asks for it", sim.call("GET", "/api/systems")[0] == 401)
+        check("and a system asks for its own account", sim.call("GET", "/systems/coupa/api/suppliers")[0] == 401)
+    finally:
+        sim.stop()
+
+
+def address_of_their_own():
+    """LLMSIM_SYSTEMS_PORT: what an agent allowed to reach "SAP" can reach there, and what it cannot."""
+    port = kit.free_port()
+    sim = kit.Sim(env={"LLMSIM_SYSTEMS_PORT": str(port)})
+    try:
+        sim.start()
+        s = Systems(sim)
+        account, secret = s.account("sap", ["Invoice.Read"])
+        status, out = s.token("sap", account, secret)
+        alone = kit.Sim(workdir=sim.workdir)
+        alone.port = port
+        key = {"Authorization": "Bearer " + secret}
+        listed = alone.call("POST", "/systems/sap/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, key)
+        check("own address: agents reach a system's tools over MCP", listed[0] == 200 and "sap_search" in listed[2], listed)
+        read = alone.call("GET", "/systems/sap/sap/opu/odata/sap/API_SUPPLIERINVOICE_PROCESS_SRV/A_SupplierInvoice", headers={"Authorization": "Bearer " + out["access_token"]})
+        check("own address: applications reach the same system's API", read[0] == 200, read)
+        check("own address: an account is still asked for", alone.call("GET", "/systems/coupa/api/suppliers")[0] == 401)
+        check("own address: it says it is up", alone.call("GET", "/healthz")[0] == 200)
+        closed = [("GET", "/"), ("GET", "/ui"), ("GET", "/guide"), ("GET", "/api/systems"), ("POST", "/api/systems/accounts"), ("PUT", "/api/systems/sap/fault"), ("GET", "/api/ui/state"),
+                  ("POST", kit.CHAT), ("DELETE", "/api/systems/activity"), ("PATCH", "/api/ui/config"), ("POST", "/healthz"), ("GET", "/systems")]
+        got = [(m, p, alone.call(m, p, {} if m != "GET" else None)[0]) for m, p in closed]
+        check("own address: the console, /api and the models are not there", all(g[2] == 404 for g in got), got)
+        for path in ("/systems/../api/systems", "/systems/%2e%2e/api/systems", "/systems/sap/../../api/systems", "//api/systems"):
+            got = alone.call("GET", path)
+            check("own address: %s leads nowhere" % path, got[0] in (401, 404) and '"accounts"' not in got[2], got)
+    finally:
+        sim.stop()
+
+
+def main():
+    with tempfile.TemporaryDirectory() as tmp:
+        sim = kit.Sim(workdir=tmp).start()
+        try:
+            s = Systems(sim)
+            accounts(s)
+            doors = everything(s, s.api("GET", "")[1]["systems"])
+            for fn in (salesforce, sap, servicenow, workday, coupa, netsuite, businesscentral):
+                fn(doors[fn.__name__], s)
+            warehouses(doors, s)
+            s.api("POST", "/sap/reset")
+            s.api("POST", "/salesforce/reset")
+            mcp(doors, s)
+            operating(doors, s)
+            kept(sim, s)
+        finally:
+            sim.stop()
+    guarded()
+    address_of_their_own()
+    print("\n%d passed, %d failed" % (len(PASSED), len(FAILED)))
+    return 1 if FAILED else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

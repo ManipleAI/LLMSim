@@ -6939,6 +6939,38 @@ class Handler(BaseHTTPRequestHandler):
             log("client closed the stream early")
 
 
+# The core systems on an address of their own (LLMSIM_SYSTEMS_PORT). An agent allowed to reach
+# "SAP" there reaches the simulated systems and nothing else: not the console, not /api, not a
+# model. On LLMSim's own port they are offered as well, for a person trying them out.
+SYSTEMS_PORT = int(os.environ.get("LLMSIM_SYSTEMS_PORT") or 0)
+
+
+class SystemsHandler(Handler):
+    def _systems_only(self, answer):
+        path = self.path.split("?")[0]
+        if path == "/healthz" and self.command == "GET":
+            return testkit.core.reply_json(self, 200, {"ok": True, "serves": "core systems"})
+        if path.startswith("/systems/"):
+            return answer()
+        self.close_connection = True  # a body nobody read must not be taken for the next request
+        testkit.core.reply_json(self, 404, {"error": "Only the simulated core systems are served here, under /systems/<system>/."})
+
+    def do_GET(self):
+        self._systems_only(super().do_GET)
+
+    def do_POST(self):
+        self._systems_only(super().do_POST)
+
+    def do_PUT(self):
+        self._systems_only(super().do_PUT)
+
+    def do_PATCH(self):
+        self._systems_only(super().do_PATCH)
+
+    def do_DELETE(self):
+        self._systems_only(super().do_DELETE)
+
+
 def main():
     os.makedirs(DATA_DIR, exist_ok=True)
     testkit.attach(sys.modules[__name__])
@@ -6995,6 +7027,10 @@ def main():
     log("console: http://localhost:%d/ui   guide: http://localhost:%d/guide" % (PORT, PORT))
     for name in sorted(API_KEYS):
         log("  %-9s http://localhost:%d/%s   key %s" % (name, PORT, name, API_KEYS[name]))
+    if SYSTEMS_PORT:
+        systems = ThreadingHTTPServer(("0.0.0.0", SYSTEMS_PORT), SystemsHandler)
+        threading.Thread(target=systems.serve_forever, daemon=True).start()
+        log("core systems alone: http://localhost:%d/systems/<system>/" % SYSTEMS_PORT)
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
 
 

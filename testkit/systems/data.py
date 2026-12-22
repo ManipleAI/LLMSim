@@ -11,6 +11,7 @@ Nothing here is a real company, person or order.
 
 import datetime as dt
 import random
+import re
 
 TODAY = dt.date(2026, 12, 18)
 CURRENCY = "EUR"
@@ -123,7 +124,8 @@ def build():
                   "Supplier": "%d" % (2000001 + i), "Country": s[1], "SearchTerm1": "V%d" % (501 + i)} for i, s in enumerate(SUPPLIERS)]
     sap_orders = [o for o in orders if o["day"] >= dt.date(2026, 7, 1)]
     so = [{"SalesOrder": o["id"], "SalesOrderType": "OR", "SoldToParty": "%d" % (1000001 + o["c"]), "SoldToPartyName": CUSTOMERS[o["c"]][0],
-           "SalesOrderDate": _d(o["day"]), "TotalNetAmount": o["total"], "TransactionCurrency": CURRENCY, "OverallSDProcessStatus": o["status"],
+           "SalesOrderDate": _d(o["day"]), "RequestedDeliveryDate": _d(o["day"] + dt.timedelta(days=7 + int(re.sub(r"\D", "", o["id"]) or 0) * 13 % 39)),
+           "TotalNetAmount": o["total"], "TransactionCurrency": CURRENCY, "OverallSDProcessStatus": o["status"],
            "SalesOrganization": "1010"} for o in sap_orders]
     soi = [{"SalesOrderItemID": "%s-%d" % (o["id"], (n + 1) * 10), "SalesOrder": o["id"], "SalesOrderItem": str((n + 1) * 10), "Material": PRODUCTS[p][0],
             "SalesOrderItemText": PRODUCTS[p][1], "RequestedQuantity": q, "NetAmount": amt, "TransactionCurrency": CURRENCY}

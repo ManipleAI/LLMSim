@@ -5,6 +5,7 @@ another's. A query runs on a read-only connection with an authorizer that is ask
 table: what an account was not granted is refused by the database, however the SQL is written.
 """
 
+import base64
 import datetime as dt
 import hashlib
 import json
@@ -14,6 +15,7 @@ import secrets
 import sqlite3
 import threading
 import time
+import urllib.parse
 import uuid
 
 from .. import core
@@ -21,7 +23,7 @@ from ..store import store
 from . import data
 from .catalogue import BOOLEANS, SYSTEMS, scope_named, scopes_of, table
 
-VERSION = "1"
+VERSION = "2"          # 2: SAP sales orders have a requested delivery date
 TOKEN_SECONDS = 3600
 KEEP_ACTIVITY = 5000
 QUERY_SECONDS = 10
@@ -29,7 +31,8 @@ MAX_ROWS = 1000
 FAULTS = ("none", "slow", "rate_limit", "down", "expired")
 
 _LOCK = threading.RLock()
-_READY, _TOKENS, _SEED = set(), {}, {}
+_READY, _TOKENS, _SEED, _CODES = set(), {}, {}, {}
+CODE_SECONDS = 120
 
 
 class Refused(Exception):
@@ -460,7 +463,14 @@ def _hash(secret):
 
 
 def account_view(a):
-    return {k: a[k] for k in ("id", "system", "name", "clientId", "scopes", "active", "created")}
+    out = {k: a.get(k) for k in ("id", "system", "name", "clientId", "scopes", "active", "created")}
+    out["kind"] = a.get("kind") or "client"
+    out["email"] = a.get("email")
+    return out
+
+
+def is_person(a):
+    return (a or {}).get("kind") == "person"
 
 
 def accounts(system=None):
@@ -477,16 +487,35 @@ def check_scopes(system, names):
     return list(dict.fromkeys(out))
 
 
-def new_account(system, name, scopes):
-    """(account, secret). The secret is kept as a hash and shown this once."""
+def new_account(system, name, scopes, kind="client", email=None, password=None):
+    """(account, secret). The secret is kept as a hash and shown this once.
+
+    A person is someone at the company with rights of their own, who signs in on the system's
+    own page from a browser. A client is an application's own account, for its server. A person
+    has an email and a password and no client id; a client has a client id and a secret."""
     if system not in SYSTEMS:
         raise Refused("missing", "There is no system called %s." % system)
+    kind = kind or "client"
+    if kind not in ("client", "person"):
+        raise Refused("bad", "kind is client or person.")
     name = str(name or "").strip()
     if not name or len(name) > 80:
         raise Refused("bad", "Give the account a name of up to 80 characters.")
-    secret = "sim_" + secrets.token_urlsafe(30)
-    account = {"id": core.new_id("acc-"), "system": system, "name": name, "clientId": "%s-%s" % (system, secrets.token_hex(6)), "hash": _hash(secret),
-               "scopes": check_scopes(system, scopes), "active": True, "created": core.now()}
+    if kind == "person":
+        email = str(email or "").strip().lower()
+        if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+            raise Refused("bad", "A person needs an email address to sign in with.")
+        if any(a.get("email") == email for a in accounts(system)):
+            raise Refused("bad", "%s already has a person signing in as %s." % (SYSTEMS[system]["name"], email))
+        secret = str(password) if password else "pw_" + secrets.token_urlsafe(12)
+        if len(secret) < 8:
+            raise Refused("bad", "A password is 8 characters or more.")
+        account = {"id": core.new_id("acc-"), "system": system, "name": name, "kind": "person", "email": email, "clientId": None, "hash": _hash(secret),
+                   "scopes": check_scopes(system, scopes), "active": True, "created": core.now()}
+    else:
+        secret = "sim_" + secrets.token_urlsafe(30)
+        account = {"id": core.new_id("acc-"), "system": system, "name": name, "clientId": "%s-%s" % (system, secrets.token_hex(6)), "hash": _hash(secret),
+                   "scopes": check_scopes(system, scopes), "active": True, "created": core.now()}
     store().put(AREA, account["id"], account)
     return account, secret
 
@@ -504,7 +533,7 @@ def change_account(account_id, body):
         if body.get("name"):
             a["name"] = str(body["name"])[:80]
         if body.get("newSecret"):
-            secret = "sim_" + secrets.token_urlsafe(30)
+            secret = ("pw_" + secrets.token_urlsafe(12)) if is_person(a) else "sim_" + secrets.token_urlsafe(30)
             a["hash"] = _hash(secret)
         if secret or not a["active"]:
             for t in [t for t, (who, _) in _TOKENS.items() if who == account_id]:
@@ -520,10 +549,119 @@ def drop_account(account_id):
 
 
 def by_secret(system, secret, client_id=None):
+    """A client account by its secret. A person's password is never a client secret: a person
+    signs in on the system's own page, and only there."""
     if not secret:
         return None
     digest = _hash(secret)
-    return next((a for a in accounts(system) if secrets.compare_digest(a["hash"], digest) and (client_id is None or a["clientId"] == client_id)), None)
+    return next((a for a in accounts(system) if not is_person(a) and secrets.compare_digest(a["hash"], digest) and (client_id is None or a["clientId"] == client_id)), None)
+
+
+def by_person(system, email, password):
+    email, digest = str(email or "").strip().lower(), _hash(str(password or ""))
+    return next((a for a in accounts(system) if is_person(a) and a.get("email") == email and secrets.compare_digest(a["hash"], digest)), None) if email and password else None
+
+
+# -- sign-in apps: public clients a browser signs a person in through ------------------------------
+#
+# An application that runs in the person's browser cannot keep a secret, so it is registered
+# with the addresses it may send the person back to and the origins its pages are served from.
+# The second list is what the system's CORS answers are made from: a page on any other origin
+# is not let through by the browser.
+
+APPS = "systemapps"
+
+
+def _urls(values, what, origin=False):
+    out = []
+    for v in values or []:
+        u = urllib.parse.urlsplit(str(v).strip())
+        if u.scheme not in ("http", "https") or not u.netloc or u.fragment or (origin and (u.path not in ("", "/") or u.query)):
+            raise Refused("bad", "%s %s is not %s." % (what, v, "an origin such as https://app.example.com" if origin else "an absolute http or https address"))
+        out.append("%s://%s" % (u.scheme, u.netloc.lower()) if origin else str(v).strip())
+    return list(dict.fromkeys(out))
+
+
+def app_view(a):
+    return {k: a.get(k) for k in ("id", "system", "name", "clientId", "redirectUris", "origins", "created")}
+
+
+def apps(system=None):
+    return [a for _, a, _ in store().docs(APPS) if system is None or a["system"] == system]
+
+
+def new_app(system, name, redirect_uris, origins):
+    if system not in SYSTEMS:
+        raise Refused("missing", "There is no system called %s." % system)
+    name = str(name or "").strip()
+    if not name or len(name) > 80:
+        raise Refused("bad", "Give the sign-in app a name of up to 80 characters.")
+    uris = _urls(redirect_uris, "The address")
+    if not uris:
+        raise Refused("bad", "Give at least one address the person is sent back to (redirectUris).")
+    app = {"id": core.new_id("app-"), "system": system, "name": name, "clientId": "%s-app-%s" % (system, secrets.token_hex(6)),
+           "redirectUris": uris, "origins": _urls(origins, "The origin", True), "created": core.now()}
+    store().put(APPS, app["id"], app)
+    return app
+
+
+def change_app(app_id, body):
+    with _LOCK:
+        a = store().get(APPS, app_id)
+        if not a:
+            raise Refused("missing", "There is no sign-in app %s." % app_id)
+        if body.get("name"):
+            a["name"] = str(body["name"]).strip()[:80]
+        if "redirectUris" in body:
+            a["redirectUris"] = _urls(body["redirectUris"], "The address") or a["redirectUris"]
+        if "origins" in body:
+            a["origins"] = _urls(body["origins"], "The origin", True)
+        store().put(APPS, app_id, a)
+        return a
+
+
+def drop_app(app_id):
+    return store().drop(APPS, app_id)
+
+
+def app_by_client(system, client_id):
+    return next((a for a in apps(system) if a["clientId"] == client_id), None) if client_id else None
+
+
+def origin_allowed(system, origin):
+    o = str(origin or "").strip().lower().rstrip("/")
+    return bool(o) and any(o in a.get("origins", []) for a in apps(system))
+
+
+def issue_code(account, app, redirect_uri, challenge):
+    code = "simcode_" + secrets.token_urlsafe(24)
+    with _LOCK:
+        for c in [c for c, v in _CODES.items() if v["until"] < time.time()]:
+            _CODES.pop(c, None)
+        _CODES[code] = {"account": account["id"], "app": app["id"], "redirect": redirect_uri, "challenge": challenge, "until": time.time() + CODE_SECONDS}
+    return code
+
+
+def take_code(system, code, client_id, redirect_uri, verifier):
+    """The person a code was given for. A code is good once, for the app and the address it was
+    asked with, and only with the verifier whose hash the page sent when it asked."""
+    with _LOCK:
+        held = _CODES.pop(str(code or ""), None)
+    app = app_by_client(system, client_id)
+    if not held or held["until"] < time.time() or not app or held["app"] != app["id"] or held["redirect"] != redirect_uri:
+        raise Refused("bad", "invalid_grant", description="The code is not valid, was used already, or was not given to this app and address.")
+    if not verifier:
+        raise Refused("bad", "invalid_grant", description="code_verifier is missing: this app was signed in with PKCE.")
+    if not secrets.compare_digest(pkce_challenge(verifier), held["challenge"]):
+        raise Refused("bad", "invalid_grant", description="code_verifier does not match the code_challenge.")
+    a = store().get(AREA, held["account"])
+    if not a or not a["active"]:
+        raise Refused("unauthenticated", "invalid_grant", description="This person is switched off.")
+    return a
+
+
+def pkce_challenge(verifier):
+    return base64.urlsafe_b64encode(hashlib.sha256(str(verifier).encode()).digest()).decode().rstrip("=")
 
 
 def issue(account):

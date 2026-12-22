@@ -137,6 +137,10 @@ def reply_raw(handler, status, raw, content_type, headers=None):
     handler.send_header("Content-Length", str(len(raw)))
     for k, v in (headers or {}).items():
         handler.send_header(k, str(v))
+    # A simulated system's CORS answer, set on the handler for the one request it is serving.
+    for k, v in (getattr(handler, "cors_headers", None) or {}).items():
+        if k not in (headers or {}):
+            handler.send_header(k, str(v))
     handler.end_headers()
     handler.wfile.write(raw)
 

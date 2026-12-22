@@ -103,7 +103,7 @@ def _basic(headers):
 
 
 def token_request(system, headers, raw):
-    """The client credentials exchange. (account, payload)"""
+    """The client credentials exchange, or a person's sign-in code traded for a token. (account, payload)"""
     ctype, text = headers.get("Content-Type") or "", (raw or b"").decode("utf-8", "replace")
     form = {}
     if "json" in ctype and text.strip().startswith("{"):
@@ -115,6 +115,9 @@ def token_request(system, headers, raw):
         form = {k: v[0] for k, v in urllib.parse.parse_qs(text).items()}
     user, secret = _basic(headers)
     client, secret = form.get("client_id") or user, form.get("client_secret") or secret
+    if form.get("grant_type") == "authorization_code":
+        a = engine.take_code(system, form.get("code"), client, form.get("redirect_uri"), form.get("code_verifier"))
+        return a, {"access_token": engine.issue(a), "token_type": "Bearer", "expires_in": engine.TOKEN_SECONDS, "scope": " ".join(a["scopes"])}
     if form.get("grant_type", "client_credentials") != "client_credentials":
         raise Refused("bad", "unsupported_grant_type")
     a = engine.by_secret(system, secret, client)
@@ -224,7 +227,7 @@ def soql_answer(a, text, prefix="/services/data/v66.0/sobjects"):
 
 # -- SAP: OData v2 -----------------------------------------------------------------------------------
 
-SAP_DATES = {"SalesOrderDate", "PurchaseOrderDate", "DocumentDate", "NetDueDate"}
+SAP_DATES = {"SalesOrderDate", "RequestedDeliveryDate", "PurchaseOrderDate", "DocumentDate", "NetDueDate"}
 
 
 def _sap(a, service, obj, row):

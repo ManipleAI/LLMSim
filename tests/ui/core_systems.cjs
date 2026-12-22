@@ -49,6 +49,25 @@ const check = (c, what) => { if (!c) throw new Error(what); };
     await page.mouse.move(5, 5);
     await shot("core-access");
   });
+  await step("a person and a sign-in app are made on Access", async () => {
+    await page.locator("#sa-kind").selectOption("person");
+    await page.locator("#sa-name").fill("Sales planner");
+    await page.locator("#sa-email").fill("planner@company0.example");
+    await page.locator("#sa-form .sy-scopes label", { hasText: "SalesOrder.Read" }).click();
+    await page.locator("#sa-form button", { hasText: "Create account" }).click();
+    await page.locator("#sa-secret", { hasText: "pw_" }).waitFor();
+    const pw = (await page.locator("#sa-secret").innerText()).replace(/\s*Copy\s*$/, "");
+    check(/^pw_/.test(pw), "no password is shown");
+    await page.locator("#sa-list tr", { hasText: "planner@company0.example" }).waitFor();
+    await page.locator("#sp-name").fill("Deliveries page");
+    await page.locator("#sp-back").fill("https://deliveries.example.com/signed-in");
+    await page.locator("#sp-origin").fill("https://deliveries.example.com");
+    await page.locator("#sp-form button", { hasText: "Add sign-in app" }).click();
+    await page.locator("#sp-list tr", { hasText: "Deliveries page" }).waitFor();
+    check((await page.locator("#sp-list tr", { hasText: "Deliveries page" }).innerText()).includes("https://deliveries.example.com"), "the origin is not listed");
+    await page.mouse.move(5, 5);
+    await shot("core-access-people");
+  });
   const tool = (name, args) => api("POST", "/systems/sap/mcp", { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }, { Authorization: "Bearer " + secret }).then(r => r.json());
   await step("what the account asks is on Activity, answered and refused", async () => {
     check(!(await tool("sap_search", { record: "supplier_invoice" })).result.isError, "the granted read was refused");

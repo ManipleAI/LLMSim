@@ -72,11 +72,13 @@ def validate_stub(defn):
 def validate_proxy(defn):
     if not isinstance(defn, dict):
         return ["a proxy is an object"]
-    problems = ["unknown field %r" % k for k in defn if k not in {"id", "url", "mode", "credential", "description"}]
+    problems = ["unknown field %r" % k for k in defn if k not in {"id", "url", "mode", "credential", "description", "identify"}]
     if not core.valid_id(defn.get("id")):
         problems.append("id is letters, digits, dot, dash, underscore or colon")
     if not isinstance(defn.get("url"), str) or not defn["url"].startswith("http"):
         problems.append("url is the real agent's base URL")
+    if not isinstance(defn.get("identify", False), bool):
+        problems.append("identify is true or false: whether the real agent is told which run it is working in")
     if defn.get("mode") not in ("record", "replay", "passthrough"):
         problems.append("mode is record, replay or passthrough")
     return problems
@@ -294,8 +296,18 @@ def _stub_endpoint(handler, method, path, rest, raw):
 
 # -- the proxy ------------------------------------------------------------------------------------
 
-def _real(defn, method, url, body=None):
-    headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+def _who(defn, run, host):
+    """What a proxy with `identify` tells the real agent: the run, the name it has there, and the core systems
+    the run gives it. With them its own calls join the run. Off unless asked for: the agent may be anybody's."""
+    if not (run and defn.get("identify")):
+        return {}
+    from .systems import runs
+    given = runs.addresses(host, run, defn["id"])
+    return dict({"X-LLMSim-Run": run, "X-LLMSim-Agent": defn["id"]}, **({"X-LLMSim-Systems": ",".join(given.values())} if given else {}))
+
+
+def _real(defn, method, url, body=None, who=None):
+    headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream", **(who or {})}
     if defn.get("credential"):
         headers.update(credentials.headers(defn["credential"]))
     req = urllib.request.Request(url, json.dumps(body).encode() if body is not None else None, headers, method=method)
@@ -413,7 +425,7 @@ def _proxy_endpoint(handler, method, path, rest, raw):
         got = seen[min(idx, len(seen) - 1)]          # the k-th time this was asked, the k-th answer it got (the last, after that)
         events = [dict(e, id=message.get("id")) for e in got]
     else:
-        status, body, ctype = _real(defn, "POST", defn["url"].rstrip("/"), message)
+        status, body, ctype = _real(defn, "POST", defn["url"].rstrip("/"), message, _who(defn, run, host))
         if status >= 500 and not body.strip().startswith("{"):
             return core.reply_json(handler, status, {"error": "the real agent answered HTTP %d" % status})
         events = _sse_events(body) if "event-stream" in ctype else [json.loads(body)]

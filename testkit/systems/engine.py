@@ -12,13 +12,14 @@ import json
 import os
 import re
 import secrets
+import shutil
 import sqlite3
 import threading
 import time
 import urllib.parse
 import uuid
 
-from .. import core
+from .. import core, timeline
 from ..store import store
 from . import data
 from .catalogue import BOOLEANS, SYSTEMS, scope_named, scopes_of, table
@@ -43,6 +44,95 @@ class Refused(Exception):
         self.kind, self.message, self.extra = kind, message, extra
 
 
+# -- a test run --------------------------------------------------------------------------
+#
+# A request that belongs to a test run is answered from that run's own copy of the records. Which
+# run that is belongs to the thread serving the request, so nothing between here and the vendor's
+# dialect has to know there are runs at all.
+
+class _In(threading.local):
+    run, agent, fault, seeding, rejects = None, "", None, False, ()
+
+
+IN = _In()
+
+
+def enter(run, agent, fault, seeding=False, rejects=()):
+    IN.run, IN.agent, IN.fault, IN.seeding, IN.rejects = run, agent, fault, seeding, rejects
+
+
+def leave():
+    enter(None, "", None)
+
+
+def runs_folder():
+    return os.path.join(folder(), "runs")
+
+
+def run_folder(run):
+    return os.path.join(runs_folder(), "run-" + run)      # never a name such as "..", whatever the run is called
+
+
+def copy_for_run(system, run):
+    """Give a run its own copy of a system's records, as they are now."""
+    with _LOCK:
+        shared, path = ready(system), os.path.join(run_folder(run), system + ".db")
+        if os.path.exists(path):
+            return
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        os.close(os.open(path, os.O_CREAT | os.O_WRONLY, 0o600))
+        a, b = sqlite3.connect("file:%s?mode=ro" % shared, uri=True), sqlite3.connect(path)
+        try:
+            a.backup(b)
+        finally:
+            a.close()
+            b.close()
+
+
+def forget_run(run):
+    with _LOCK:
+        base = run_folder(run)
+        _READY.difference_update([p for p in _READY if p.startswith(base + os.sep)])
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def find_in_run(run, system, obj, value):
+    enter(run, "", None)
+    try:
+        return find(system, obj, value)
+    finally:
+        leave()
+
+
+def meets(want, got):
+    """Whether a field's value is what a rule looks for: the value itself, or {"over": n} or {"under": n}."""
+    if not isinstance(want, dict):
+        return want == got or str(want) == str(got)
+    try:
+        return all(float(got) > n if k == "over" else float(got) < n for k, n in want.items())
+    except (TypeError, ValueError):
+        return False
+
+
+def _ruled(system, obj, op, row, changed=None):
+    """A company's own rule says no to a write: an amount over a limit, a closed period. The run
+    brought the rule. An update is judged on the record as it would be, if it touches what the rule is about."""
+    for rule in IN.rejects:
+        when = rule.get("when") or {}
+        if rule["object"] == obj and rule.get("on", op) == op and all(meets(w, row.get(f)) for f, w in when.items()) \
+                and (changed is None or not when or any(f in changed for f in when)):
+            raise Refused("bad", rule["message"], object=obj, rejected=True)
+
+
+def _changed(system, obj, op, before, after):
+    """Say on the run's timeline what a write did. The scenario's own records are its seed."""
+    if not IN.run:
+        return
+    spec, row = SYSTEMS[system]["objects"][obj], after or before
+    timeline.emit(IN.run, "state_change", IN.agent, None, {"op": "seed" if IN.seeding else op, "collection": "%s.%s" % (system, spec["tool"]), "key": str(row[spec["shown"] or spec["key"]]),
+                                                          "before": before, "after": after, "system": system, "object": obj})
+
+
 # -- the records --------------------------------------------------------------------------
 
 def folder():
@@ -54,10 +144,10 @@ def folder():
 
 
 def _file(system):
-    return os.path.join(folder(), system + ".db")
+    return os.path.join(run_folder(IN.run), system + ".db") if IN.run else os.path.join(folder(), system + ".db")
 
 
-def _seed(system):
+def first_records(system):
     if not _SEED:
         _SEED.update(data.build())
     return _SEED[system]
@@ -80,7 +170,7 @@ def fill(system):
         with db:
             db.execute("create table _meta (version text)")
             db.execute("insert into _meta values (?)", (VERSION,))
-            for obj, rows in _seed(system).items():
+            for obj, rows in first_records(system).items():
                 cols = list(rows[0])
                 db.execute('create table "%s" (%s)' % (table(obj), ", ".join('"%s" %s' % (c, _sqltype([r[c] for r in rows])) for c in cols)))
                 db.executemany('insert into "%s" values (%s)' % (table(obj), ",".join("?" * len(cols))), [[r[c] for c in cols] for r in rows])
@@ -421,8 +511,11 @@ def create(system, obj, fields):
                 row[c] = started[c]
         if first and not row.get(first[0]):
             row[first[0]] = first[1]
+        _ruled(system, obj, "create", row)
         _write(system, 'insert into "%s" (%s) values (%s)' % (table(obj), ",".join('"%s"' % c for c in row), ",".join("?" * len(row))), list(row.values()))
-        return find(system, obj, row[key], key)
+        made = find(system, obj, row[key], key)
+        _changed(system, obj, "create", None, made)
+        return made
 
 
 def update(system, obj, value, fields):
@@ -431,8 +524,11 @@ def update(system, obj, value, fields):
         if not have:
             return None
         row, key = _checked(system, obj, fields, False), SYSTEMS[system]["objects"][obj]["key"]
+        _ruled(system, obj, "update", dict(have, **row), row)
         _write(system, 'update "%s" set %s where "%s" = ?' % (table(obj), ", ".join('"%s" = ?' % c for c in row), key), list(row.values()) + [have[key]])
-        return find(system, obj, have[key], key)
+        now = find(system, obj, have[key], key)
+        _changed(system, obj, "update", have, now)
+        return now
 
 
 def delete(system, obj, value):
@@ -440,7 +536,9 @@ def delete(system, obj, value):
         have = find(system, obj, value)
         if have:
             key = SYSTEMS[system]["objects"][obj]["key"]
+            _ruled(system, obj, "delete", have)
             _write(system, 'delete from "%s" where "%s" = ?' % (table(obj), key), [have[key]])
+            _changed(system, obj, "delete", have, None)
         return have
 
 
@@ -713,10 +811,13 @@ def set_fault(system, mode, times=None):
 def meet_fault(system):
     """Do to this request what the system's fault says."""
     with _LOCK:
-        f = fault(system)
+        # A fault the run brought wins over the system's own, "none" included.
+        f = dict(IN.fault) if IN.fault else fault(system)
         if f["mode"] == "none":
             return
-        if f.get("times"):
+        if IN.fault and f.get("times"):
+            IN.fault.update({"times": f["times"] - 1} if f["times"] > 1 else {"mode": "none"})
+        elif f.get("times"):
             set_fault(system, f["mode"], f["times"] - 1) if f["times"] > 1 else set_fault(system, "none")
     if f["mode"] == "slow":
         time.sleep(float(os.environ.get("LLMSIM_SLOW_SECONDS") or 8))

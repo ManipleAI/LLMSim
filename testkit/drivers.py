@@ -172,6 +172,9 @@ class HttpDriver(Driver):
     def send(self, text):
         self.turn += 1
         values = {"message": text, "turn": self.turn, "conversation": self.conversation, "run": self.ctx.run, "agent": self.ctx.agent}
+        # The core systems this run gives the agent: their MCP addresses, all as a list or one by name.
+        given = self.ctx.base_urls.get("systems") or {}
+        values.update({"systems": list(given.values())}, **{"systems." + s: url for s, url in given.items()})
         body = fill(self.cfg.get("body") or {"message": "{{message}}"}, values)
         headers = dict(fill(self.cfg.get("headers") or {}, values), **_auth_headers(self.cfg, self.ctx), **self.ident(self.cfg["url"]))
         started = time.time()
@@ -289,6 +292,8 @@ class ProcessDriver(Driver):
         for vendor, url in self.ctx.base_urls.items():
             if isinstance(url, str):                      # the run's own base URLs are a dict, and an environment holds text
                 env["LLMSIM_URL_" + vendor.upper()] = url
+        for system, url in (self.ctx.base_urls.get("systems") or {}).items():
+            env["LLMSIM_SYSTEM_" + system.upper()] = url      # its MCP address; without /mcp, its own API
         env.update({k: str(v) for k, v in (self.cfg.get("env") or {}).items()})
         argv = [a.replace("{message}", text) for a in self.cfg["command"]]
         started = time.time()

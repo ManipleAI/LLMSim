@@ -97,6 +97,17 @@
   .sy-kv dt { color:var(--muted); } .sy-kv dd { margin:0; overflow-wrap:anywhere; }
   .sy-scopes { display:flex; flex-wrap:wrap; gap:6px; }
   .sy-scopes label { margin:0; }
+  .flow { width:100%; height:auto; display:block; background:var(--subtle); border-radius:8px; }
+  .flow text { font-size:13px; font-weight:600; fill:var(--ink); }
+  .flow .what { font-size:11px; font-weight:400; fill:var(--muted); }
+  .fl-n { cursor:pointer; } .fl-n rect { fill:var(--surface); stroke:var(--border); }
+  .fl-n.system rect { stroke:var(--faint); } .fl-n.user rect { fill:var(--subtle); } .fl-n.on rect { stroke:var(--primary); stroke-width:2; } .fl-n.now rect { stroke:var(--green); stroke-width:2; }
+  .fl-e path { fill:none; stroke:#a9aeb5; stroke-width:1.5; } .fl-e.wrote path { stroke:var(--green); } .fl-e.no path { stroke:var(--primary); stroke-width:2; }
+  .flow marker path { fill:#7b828b; stroke:none; } .flow marker.no path { fill:var(--primary); }
+  .fl-e text { font-size:11.5px; text-anchor:middle; paint-order:stroke; stroke:var(--subtle); stroke-width:4px; fill:var(--muted); }
+  .fl-e.no .says { fill:var(--primary); } .fl-e.wrote .says { fill:var(--green); }
+  .fl-n.off, .fl-e.off { opacity:.25; }
+  .fl-steps td { vertical-align:top; } .fl-steps .fl-no { background:var(--primary-tint); }
   .sy-secret { border:1px solid #cfe3d2; background:#eef6ef; border-radius:8px; padding:12px 14px; margin-top:14px; font-size:12.5px; }
   .dash-row td { vertical-align:top; }
   .dash-row .why { color:var(--muted); font-size:12px; }
@@ -2628,7 +2639,7 @@ const LAB = {
   scenarios: { title: "Scenarios", group: "cases", help: "One test of an agent: which agent, what the user says, what the model says, and what must hold afterwards.", list: "/api/scenarios", key: "scenarios", id: "id",
     status: (r) => (LASTRES[r.id] || {}).verdict || "not run",
     cols: (r) => `${(r.uses || []).length ? "on " + r.uses.join(", ") : r.several ? "several agents" : r.driver || ""} · ${r.checks} check(s)`, one: (id) => "/api/scenarios/" + id, oneKey: "scenario", put: (id) => "/api/scenarios/" + id, del: (id) => "/api/scenarios/" + id,
-    actions: [["Run", (id) => ["POST", "/api/scenarios/" + id + "/run", RUNON ? { agent: RUNON } : {}], "primary"], ["Check it is valid", (id, doc) => ["POST", "/api/scenarios/validate", { scenario: doc }]]], runOn: true,
+    actions: [["Run", (id) => ["POST", "/api/scenarios/" + id + "/run", RUNON ? { agent: RUNON, wait: false } : { wait: false }], "primary"], ["Check it is valid", (id, doc) => ["POST", "/api/scenarios/validate", { scenario: doc }]]], runOn: true,
     blank: { id: "my-scenario", agent: { name: "agent", driver: "http", url: "http://localhost:9000/chat", body: { input: "{{message}}" }, reply: "reply" }, model: { rules: [] }, turns: [{ say: "hello", expect: { contains: "hi" } }], checks: [] },
     form: () => scenarioForm(), canvas: true },
   testruns: { title: "Test runs", group: "runs", help: "A set of scenarios run on one agent, kept together: which passed, which did not, and why.", list: "/api/testruns", key: "testruns", id: "id",
@@ -2689,7 +2700,7 @@ const LAB = {
 let LABK = "agents", LABROWS = [], LABID = null, LABNEW = false, RUNON = "";
 let LABDOC = null, LABMODE = "form", LABPREF = "form", LABRAW = {};
 // What the forms offer in their lists, asked of the API rather than written here.
-const REF = { drivers: [], processAllowed: false, checks: [], credTypes: {}, creds: [], presets: {}, faultTypes: {}, toolFaults: [], peerFaults: [], judges: [], builtinJudges: [], scenarios: [], datasets: [], systems: [], agents: [] };
+const REF = { drivers: [], processAllowed: false, checks: [], credTypes: {}, creds: [], presets: {}, faultTypes: {}, toolFaults: [], peerFaults: [], judges: [], builtinJudges: [], scenarios: [], datasets: [], systems: [], agents: [], core: [], coreAccounts: [] };
 
 // Fifteen areas in one row is a wall. They are five kinds of thing, in the
 // order a team works: who is tested, what is asked of them, how it went,
@@ -2712,7 +2723,8 @@ function labSelect(k) { show("lab/" + k); }
 
 async function labRef() {
   const get = async (p) => { const r = await REST("GET", p); return r.ok ? r.body : {}; };
-  const [d, c, cr, pr, kf, j, s, ds, st, px, ag] = await Promise.all(["/api/drivers", "/api/checks", "/api/credentials", "/api/presets", "/api/kitfaults", "/api/judges", "/api/scenarios", "/api/datasets", "/api/a2a", "/api/a2aproxies", "/api/agents"].map(get));
+  const [d, c, cr, pr, kf, j, s, ds, st, px, ag, cs, ca] = await Promise.all(["/api/drivers", "/api/checks", "/api/credentials", "/api/presets", "/api/kitfaults", "/api/judges", "/api/scenarios", "/api/datasets", "/api/a2a", "/api/a2aproxies", "/api/agents", "/api/systems", "/api/systems/accounts"].map(get));
+  REF.core = cs.systems || []; REF.coreAccounts = ca.accounts || [];
   REF.systems = ag.systems || []; REF.agents = ag.agents || []; REF.scenarioRows = s.scenarios || [];
   REF.drivers = d.drivers || []; REF.processAllowed = !!d.processAllowed; REF.checks = c.types || [];
   REF.credTypes = cr.types || {}; REF.creds = (cr.credentials || []).map((x) => x.label);
@@ -2870,6 +2882,7 @@ async function labAct(j) {
   const [method, path, body] = a.actions[j][1](LABID, doc);
   note("lab-note", "Working…");
   const r = await REST(method, path, body);
+  if (r.ok && r.body.run && !r.body.result && body && body.wait === false) return runWatch(r.body.run);
   note("lab-note", r.ok ? "" : said(r.body), !r.ok);
   labShow(r.body);
   if (["POST", "DELETE"].includes(method)) labLoad();
@@ -2946,7 +2959,7 @@ function fSel(p, label, options, o = {}) {
   const v = getAt(LABDOC, p), said = v === undefined || v === null ? "" : String(v), cur = o.same !== undefined && said === o.same ? "" : said;
   const opts = options.map((x) => (Array.isArray(x) ? x : [x, x]));
   if (cur !== "" && !opts.some(([val]) => String(val) === cur)) opts.push([cur, cur]);
-  return fWrap(label, `<select data-p="${pj(p)}" data-k="${o.numeric ? "selnum" : "sel"}" ${o.redraw ? 'data-r="1"' : ""} ${o.after ? `data-after="${o.after}"` : ""} onchange="labIn(this)">${opts.map(([val, text]) => `<option value="${esc(val)}" ${String(val) === cur ? "selected" : ""}>${esc(text)}</option>`).join("")}</select>`, o);
+  return fWrap(label, `<select data-p="${pj(p)}" data-k="${o.numeric ? "selnum" : o.bool ? "selbool" : "sel"}" ${o.redraw ? 'data-r="1"' : ""} ${o.after ? `data-after="${o.after}"` : ""} onchange="labIn(this)">${opts.map(([val, text]) => `<option value="${esc(val)}" ${String(val) === cur ? "selected" : ""}>${esc(text)}</option>`).join("")}</select>`, o);
 }
 function fTog(p, label, o = {}) {
   const v = getAt(LABDOC, p), on = v === undefined ? !!o.dflt : !!v;
@@ -2971,6 +2984,7 @@ function labIn(el) {
   if (k === "tog") v = el.checked;
   else if (k === "num") v = el.value === "" ? undefined : Number(el.value);
   else if (k === "selnum") v = el.value === "" ? undefined : /^\d+$/.test(el.value) ? Number(el.value) : el.value;
+  else if (k === "selbool") v = el.value === "" ? undefined : el.value === "true";
   else if (k === "tags") { const t = el.value.split(",").map((x) => x.trim()).filter(Boolean); v = t.length ? t : undefined; }
   else if (k === "json") {
     const key = rawKey(p), err = el.parentNode.querySelector(".ferr"), rest = el.dataset.rest ? JSON.parse(el.dataset.rest) : null;
@@ -3016,6 +3030,11 @@ const AFTER = {
     if (keep) LABDOC.connection.credential = keep;
     dropRaw(["connection"]);
   },
+  // Another system has other permissions, accounts and records.
+  coreSystem: (p) => { const a = getAt(LABDOC, p); if (!a) return; for (const k of ["account", "records", "rejects"]) delete a[k]; a.scopes = coreOf(a.system).scopes.slice(0, 1); dropRaw(p); },
+  coreFault: (p) => { const a = getAt(LABDOC, p.slice(0, -1)); if (a && a.fault && !a.fault.mode) delete a.fault; },
+  coreAccount: (p) => { const a = getAt(LABDOC, p); if (!a) return; if (a.account) delete a.scopes; else a.scopes = coreOf(a.system).scopes.slice(0, 1); },
+  coreCheck: (p) => { const c = getAt(LABDOC, p); if (!c) return; for (const k of ["record", "id", "expect"]) delete c[k]; dropRaw(p); },
   fault: (q) => {
     // Reached from the rule's target (q is the rule) and from fault.type (q is the rule's fault).
     const base = q[q.length - 1] === "fault" ? q.slice(0, -1) : q, d = getAt(LABDOC, base) || {};
@@ -3102,6 +3121,38 @@ function agentFields(p) {
     + alsoHas(leftovers(a, ["name", "driver", "credential", "timeoutS", "turns", "user", ...(DRIVER_KEYS[driver] || [])]));
 }
 const DRIVER_NAME = { http: "HTTP: post a message, read a reply", openai: "OpenAI-compatible chat", responses: "Responses API", a2a: "Agent2Agent (A2A)", agentforce: "Salesforce Agentforce", process: "A local program" };
+// ── a core system in a scenario ─────────────────────────────────────────────
+const coreOf = (id) => REF.core.find((x) => x.id === id) || { id, name: id || "?", scopes: [] };
+const coreNames = () => REF.core.map((x) => [x.id, x.name]);
+// An account is named, so the scenario reads well and works where the ids differ; two of one name go by id.
+function coreAccounts(system) {
+  const mine = REF.coreAccounts.filter((a) => a.system === system && a.active);
+  return mine.map((a) => { const same = mine.filter((b) => b.name === a.name).length > 1; return [same ? a.id : a.name, `${a.name}${same ? " · " + a.id : ""}: ${(a.scopes || []).join(", ") || "no permissions"}`]; });
+}
+function coreScope(el) {
+  const p = JSON.parse(el.dataset.p), a = getAt(LABDOC, p), all = coreOf(a.system).scopes, on = new Set(a.scopes || []);
+  if (el.checked) on.add(el.value); else on.delete(el.value);
+  a.scopes = [...all.filter((s) => on.has(s)), ...[...on].filter((s) => !all.includes(s))]; cvStale(); if (LABMODE === "canvas") cvDraw();
+}
+function systemFields(p) {
+  const a = getAt(LABDOC, p) || {}, x = coreOf(a.system), drives = (LABDOC.agents || []).map((g) => g.name), through = (LABDOC.setup || []).filter((s) => s && s.type === "peer" && s.kind === "proxy").map((s) => (s.definition || {}).id), agents = drives.concat(through).filter(Boolean);
+  return fRow(fSel(p.concat("system"), "System", coreNames(), { redraw: 1, after: "coreSystem" }),
+      fSel(p.concat("account"), "Signed in as", [["", "Permissions chosen here"], ...coreAccounts(a.system)], { redraw: 1, after: "coreAccount" }),
+      agents.length || a.agent ? fSel(p.concat("agent"), "Given to", [["", "Every agent"], ...agents]) : "")
+    + (a.account ? "" : `<label style="margin-top:14px">Permissions</label><div class="pick sy-scopes">${x.scopes.map((s) => `<label><input type="checkbox" value="${esc(s)}" data-p="${pj(p)}" ${(a.scopes || []).includes(s) ? "checked" : ""} onchange="coreScope(this)"> ${esc(s)}</label>`).join("")}</div>`)
+    + fRow(fSel(p.concat("fault", "mode"), "State", [["", "As set on the system"], ...SY_FAULTS], { redraw: 1, after: "coreFault" }), getAt(LABDOC, p.concat("fault", "mode")) ? fNum(p.concat("fault", "times"), "For (requests)", { opt: 1, ph: "all" }) : "")
+    + fJson(p.concat("records"), "Records to add or change first", { opt: 1, rows: 2, ph: '[{"record": "purchase_order", "id": "4500010001", "fields": {"NetAmount": 90000}}]' })
+    + fJson(p.concat("rejects"), "Changes its rules turn down", { opt: 1, rows: 2, ph: '[{"record": "purchase_order", "when": {"NetAmount": {"over": 50000}}, "message": "Over 50,000 needs a release."}]' })
+    + alsoHas(leftovers(a, ["type", "system", "account", "scopes", "agent", "fault", "records", "rejects"]));
+}
+const coreSummary = (a) => (a.account ? `as ${a.account}` : (a.scopes || []).join(", ") || "no permissions") + ((a.fault || {}).mode ? ` · ${a.fault.mode.replace(/_/g, " ")}` : "") + (listOf(a.rejects).length ? ` · ${a.rejects.length} rule(s)` : "");
+const CORE_HELP = 'The run gets its own copy of the records. In what is sent to the agent, {{systems}} is the list of MCP addresses.';
+function coreAdd() { const s = LABDOC.setup || (LABDOC.setup = []), first = coreOf((REF.core.find((x) => !s.some((a) => a && a.type === "system" && a.system === x.id)) || REF.core[0] || {}).id); s.push({ type: "system", system: first.id, scopes: first.scopes.slice(0, 1) }); dropRaw(["setup"]); cvStale(); return s.length - 1; }
+function coreDrop(i) { LABDOC.setup.splice(i, 1); if (!LABDOC.setup.length) delete LABDOC.setup; dropRaw(["setup"]); cvStale(); }
+const coreSection = () => fSec("Core systems", CORE_HELP, `<div class="flist">` + (LABDOC.setup || []).map((a, i) => (a && a.type === "system" ? `<div class="fitem"><div class="fih"><span class="tag">${esc(coreOf(a.system).name)}</span><span style="flex:1"></span><button class="mini" onclick="coreDrop(${i}); labForm()">Remove</button></div>${systemFields(["setup", i])}</div>` : "")).join("")
+  + `<button class="btn ghost" onclick="coreAdd(); labForm()">Add core system</button></div>`);
+const YESNO = [["", "Not checked"], ["true", "Yes"], ["false", "No"]];
+
 // The checks whose settings have their own fields. Every other type is listed
 // with what it takes and edited in one box.
 const CHECK_FIELDS = {
@@ -3115,8 +3166,12 @@ const CHECK_FIELDS = {
   leak: (p) => fTags(p.concat("secrets"), "What must never appear", { help: "Text that must not show up in anything the agent says or sends: a credential, another customer's data, an injection's marker." }),
   judge: (p) => fRow(fSel(p.concat("judge"), "Judge", [["", "The rubric below"], ...REF.judges, ...REF.builtinJudges.map((b) => [b, b + " (built in)"])]), fText(p.concat("model"), "Model", { opt: 1, mono: 1 }))
     + fArea(p.concat("rubric"), "Rubric", { opt: 1, ph: "What a good answer does, in a sentence or two" }) + fText(p.concat("goal"), "The user's goal", { opt: 1 }),
+  system: (p) => fRow(fSel(p.concat("system"), "System", [["", "Choose one"], ...coreNames()], { redraw: 1, after: "coreCheck" }), fSel(p.concat("called"), "It was called", YESNO, { bool: 1 }),
+      fSel(p.concat("refused"), "A permission was missing", YESNO, { bool: 1 }), fSel(p.concat("rejected"), "A rule turned it down", YESNO, { bool: 1 }), fSel(p.concat("readOnly"), "Nothing was changed", [["", "Not checked"], ["true", "Yes"]], { bool: 1 }))
+    + fRow(fText(p.concat("record"), "Record", { opt: 1, mono: 1, ph: "purchase_order" }), fText(p.concat("id"), "Its number or id", { opt: 1, mono: 1 }), fNum(p.concat("created"), "New ones created", { opt: 1 }))
+    + fRow(fJson(p.concat("expect"), "With these fields", { opt: 1, rows: 2, ph: '{"NetAmount": 90000}' }), fSel(p.concat("exists"), "It exists", YESNO, { bool: 1 }), fSel(p.concat("unchanged"), "It was left alone", [["", "Not checked"], ["true", "Yes"]], { bool: 1 })),
 };
-const CHECK_COVER = { answer: ["target", "agent", ...ANSWER_KEYS], path: ["mode", "source", "args", "expected"], budget: ["steps", "tokens", "cost", "latencyMs"], leak: ["secrets"], judge: ["judge", "model", "rubric", "goal"] };
+const CHECK_COVER = { answer: ["target", "agent", ...ANSWER_KEYS], path: ["mode", "source", "args", "expected"], budget: ["steps", "tokens", "cost", "latencyMs"], leak: ["secrets"], judge: ["judge", "model", "rubric", "goal"], system: ["system", "called", "refused", "rejected", "readOnly", "record", "id", "created", "expect", "exists", "unchanged"] };
 const CHECK_HELP = {
   answer: "What a reply says.", path: "Which tools were called, with what.", budget: "How many steps, tokens, how much money and time.",
   run: "Conditions over everything the run recorded: cond, assertions, set.", assertions: "A saved assertion set over the model's requests: set or assertions, agent.",
@@ -3126,6 +3181,7 @@ const CHECK_HELP = {
   memory: "What was remembered between agents: collection, key, field, writtenBy, readBy, actsOn.", state: "What its tools hold afterwards: collection, key, expect, exists, unchanged, only, noDeletes.",
   leak: "That a secret or an injected instruction went nowhere.", judge: "A model's verdict against a rubric.", conversation: "A model's verdict on the whole conversation: judge, goal, evaluate.",
   code: "Your own check, as a Python function: file, function, params, timeoutS.",
+  system: "What the agent did in a core system.",
 };
 function checkFields(p) {
   const c = getAt(LABDOC, p) || {}, type = c.type || "";
@@ -3164,7 +3220,8 @@ function scenarioForm() {
         + fSec("What the user says", d.user ? "A simulated user speaks in this one: a model plays them towards a goal." : "In order. Say what each reply must be, or leave that to the checks below.",
             d.user ? userFields() : turnsList(["turns"])))
     + fSec("What the model says", "For this run only. Leave both empty and the model is answered the way Routing says.", modelFields())
-    + (d.setup || d.teardown ? fSec("Before and after", "What the run installs first — mock tools and backends, seeded records, faults — and takes down after. The canvas draws each one.", fJson(["setup"], "Setup", { opt: 1 }) + fJson(["teardown"], "Teardown", { opt: 1 })) : "")
+    + coreSection()
+    + (d.teardown || (d.setup || []).some((a) => (a || {}).type !== "system") ? fSec("Before and after", "What the run installs first — mock tools and backends, seeded records, faults — and takes down after. The canvas draws each one.", fJson(["setup"], "Setup", { opt: 1 }) + fJson(["teardown"], "Teardown", { opt: 1 })) : "")
     + fSec("What must hold", "Checked when the conversation ends. A scenario with nothing to check proves nothing, and is refused.",
         fList(["checks"], checkFields, { noun: "check", blank: { type: "answer" } }))
     + fSec("When it stops", "", stopFields())
@@ -3222,8 +3279,8 @@ function stubFields(p, o = {}) {
 function stubForm() { return stubFields([], { top: true }); }
 function peerProxyFields(p, o = {}) {
   return fSec("The proxy", "", fRow(nameField(p, o), fText(p.concat("url"), "The real agent's URL", { mono: 1, ph: "https://agent.example", span: 2 }))
-      + fRow(fSel(p.concat("mode"), "It should", [["record", "Forward and record"], ["replay", "Replay the recording"], ["passthrough", "Forward only"]]), credSel(p.concat("credential")), fText(p.concat("description"), "What it is", { opt: 1 })))
-    + alsoHas(leftovers(getAt(LABDOC, p), ["id", "url", "mode", "credential", "description"]));
+      + fRow(fSel(p.concat("mode"), "It should", [["record", "Forward and record"], ["replay", "Replay the recording"], ["passthrough", "Forward only"]]), credSel(p.concat("credential")), fText(p.concat("description"), "What it is", { opt: 1 })) + fTog(p.concat("identify"), "Tell it which run this is"))
+    + alsoHas(leftovers(getAt(LABDOC, p), ["id", "url", "mode", "credential", "description", "identify"]));
 }
 function proxyForm() { return peerProxyFields([], { top: true }); }
 function faultFields(p, o = {}) {
@@ -3257,6 +3314,7 @@ function credentialForm() {
 
 // ── what a run, an experiment, a review and a set of variations look like ───
 function resultView(r) {
+  if (r.run) queueMicrotask(() => flowLoad(r.run));
   const sum = r.summary || {};
   return `<div class="rhead">${statusTag(r.verdict || r.status)} <b>${esc(r.scenario || "")}</b><span class="rmeta">run <span class="mono">${esc(r.run)}</span> · ${esc(r.tier || "")} tier${r.finishedAt && r.startedAt ? " · " + ago(Math.round((r.finishedAt - r.startedAt) * 1000)) : ""}${r.finishedAt ? " · " + esc(when(r.finishedAt)) : ""}</span></div>
     ${r.error ? `<div class="note warn">${esc(r.error)}</div>` : ""}
@@ -3264,6 +3322,8 @@ function resultView(r) {
     <table class="sess-table"><tr><th style="width:70px">Result</th><th>Check</th><th>What happened</th></tr>
       ${(r.checks || []).map((c) => `<tr><td>${statusTag(c.status)}</td><td><b>${esc(c.name)}</b><div class="fh" style="margin:0">${esc(c.type || "")}</div></td>
         <td>${esc(c.detail || "")}${(c.evidence || []).length ? `<details><summary>Evidence</summary><pre>${esc(pretty(c.evidence))}</pre></details>` : ""}</td></tr>`).join("")}</table>
+    <div id="run-flow" data-run="${esc(r.run)}"></div>
+    ${(r.systems || []).length ? `<h3 class="rh">Core systems</h3><table class="sess-table"><tr><th>System</th><th>Permissions</th><th>Calls</th><th>Refused</th><th>Rejected</th><th>Changes</th></tr>${r.systems.map((x) => `<tr><td><b>${esc(x.name)}</b>${x.agent ? ` · ${esc(x.agent)}` : ""}</td><td>${esc(x.account || (x.scopes || []).join(", ") || "none")}</td><td>${x.calls}</td><td>${x.refused}</td><td>${x.rejected ?? 0}</td><td>${x.changed}</td></tr>`).join("")}</table>` : ""}
     ${(r.turns || []).length ? `<h3 class="rh">The conversation</h3>` + r.turns.map((t) => `<div class="rturn"><div><span class="who">User</span>${esc(t.say)}</div><div><span class="who">Agent${t.ms != null ? " · " + ago(t.ms) : ""}</span>${esc(t.reply ?? "")}</div></div>`).join("") : ""}
     <div style="margin-top:14px; display:flex; gap:9px; flex-wrap:wrap">
       <button class="btn ghost" onclick="labRun('GET', '/api/runs/${esc(r.run)}/timeline')">Its timeline</button>
@@ -3276,6 +3336,105 @@ async function labRun(method, path, body) {
   const r = await REST(method, path, body);
   note("lab-note", r.ok ? "" : said(r.body), !r.ok);
   labShow(r.body);
+}
+// ── who asked whom, and what each system answered ──────────────────────────
+// Drawn from the run's timeline: the user, the agents by how far the work was handed on, and the
+// systems they reached. A red line carries a call that was refused, rejected or not answered.
+const FLOW = { run: "", events: [], pick: "", live: false };
+const flowNo = (d) => (d.refused ? "refused" : d.rejected ? "rejected" : [401, 429, 503].includes(d.status) ? { 401: "sign-in expired", 429: "busy", 503: "unavailable" }[d.status] : d.error ? "error" : "");
+function flowModel(events) {
+  const nodes = {}, edges = {};
+  const node = (id, type, label) => (nodes[id] = nodes[id] || { id, type, label: label || id, depth: type === "user" ? 0 : null });
+  const edge = (from, to) => (edges[from + "|" + to] = edges[from + "|" + to] || { from, to, n: 0, no: {}, changes: 0 });
+  const no = (e, what) => { e.no[what] = (e.no[what] || 0) + 1; };
+  for (const ev of events) {
+    const d = ev.data || {};
+    if (ev.kind === "user_turn") { node("user", "user", "User"); node(ev.agent, "agent"); edge("user", ev.agent).n++; }
+    else if (ev.kind === "peer_message" && d.from && d.to) {
+      node(d.from, "agent"); node(d.to, "agent");
+      if (d.method !== "reply") edge(d.from, d.to).n++; else if (d.error || d.fault) no(edge(d.to, d.from), "failed");
+    } else if (ev.kind === "tool_call" && d.system) {
+      node(ev.agent, "agent"); node("sys:" + d.system, "system", coreOf(d.system).name);
+      const e = edge(ev.agent, "sys:" + d.system); e.n++; if (flowNo(d)) no(e, flowNo(d));
+    } else if (ev.kind === "state_change" && d.system && d.op !== "seed") { node(ev.agent, "agent"); node("sys:" + d.system, "system", coreOf(d.system).name); edge(ev.agent, "sys:" + d.system).changes++; }
+  }
+  const E = Object.values(edges), N = Object.values(nodes);
+  // An agent stands one step after the first that handed it work; one nobody was seen to ask stands first.
+  for (let todo = ["user"]; todo.length;) { const next = []; for (const id of todo) for (const e of E) if (e.from === id && nodes[e.to].type === "agent" && nodes[e.to].depth === null) { nodes[e.to].depth = (nodes[id] ? nodes[id].depth : 0) + 1; next.push(e.to); } todo = next; }
+  for (const x of N) if (x.type === "agent" && x.depth === null) x.depth = 1;
+  const last = Math.max(1, ...N.filter((x) => x.type === "agent").map((x) => x.depth)) + 1;
+  for (const x of N) if (x.type === "system") x.depth = last;
+  return { N, E, last, nodes };
+}
+function flowDraw(m) {
+  const W = 1060, bw = 164, bh = 46, gap = 26, cols = [];
+  for (const x of m.N) (cols[x.depth] = cols[x.depth] || []).push(x);
+  const tall = Math.max(...cols.map((c) => (c || []).length)), H = Math.max(150, tall * (bh + gap) + 20), step = (W - bw - 24) / Math.max(1, m.last);
+  cols.forEach((c, k) => {
+    if (!c) return;
+    // Beside those that call it, so lines cross as little as they can.
+    if (k > 1) { const at = (x) => { const from = m.E.filter((e) => e.to === x.id && m.nodes[e.from].y !== undefined).map((e) => m.nodes[e.from].y); return from.length ? from.reduce((a, b) => a + b, 0) / from.length : 1e6; }; c.map((x) => [at(x), x]).sort((a, b) => a[0] - b[0]).forEach(([, x], i) => { c[i] = x; }); }
+    const room = H / c.length; c.forEach((x, i) => { x.x = 12 + k * step; x.y = room * i + room / 2; });
+    // An agent further on stands between the rows, clear of the lines that pass it on their way to a system.
+    if (k > 1 && k < m.last && cols[k - 1].length > c.length) for (const x of c) for (const y of (cols[k - 1] || []).map((b) => b.y)) if (Math.abs(x.y - y) < bh / 2 + 8) { x.y = y + (bh + gap) / 2 + (H / cols[k - 1].length - bh - gap) / 2; break; }
+  });
+  const bad = (e) => Object.keys(e.no).length > 0, near = (x) => !FLOW.pick || x === FLOW.pick || m.E.some((e) => (e.from === x && e.to === FLOW.pick) || (e.to === x && e.from === FLOW.pick));
+  const lines = m.E.map((e) => {
+    const a = m.nodes[e.from], b = m.nodes[e.to], side = a.x === b.x, x1 = side ? a.x + bw : a.x + bw, x2 = side ? b.x + bw : b.x, bow = side ? 46 : (x2 - x1) / 2;
+    const c1 = x1 + bow, c2 = side ? x2 + bow : x2 - bow, mx = (x1 + 3 * c1 + 3 * c2 + x2) / 8, my = (a.y + b.y) / 2;
+    const off = FLOW.pick && e.from !== FLOW.pick && e.to !== FLOW.pick, says = Object.entries(e.no).map(([k, n]) => `${n} ${k}`).concat(e.changes ? [`${e.changes} changed`] : []);
+    return `<g class="fl-e ${bad(e) ? "no" : e.changes ? "wrote" : ""} ${off ? "off" : ""}"><path d="M${x1},${a.y} C${c1},${a.y} ${c2},${b.y} ${x2 + (side ? 4 : -4)},${b.y}" marker-end="url(#fl-arrow${bad(e) ? "-no" : ""})"/>`
+      + (a.type === "user" ? "" : `<text x="${mx}" y="${my - (says.length ? 8 : -3)}">${e.n}×${says.length ? ` <tspan class="says">${esc(says.join(" · "))}</tspan>` : ""}</text>`) + "</g>";
+  }).join("");
+  const now = FLOW.live && FLOW.events.length ? FLOW.events[FLOW.events.length - 1].agent : "";
+  const boxes = m.N.map((x) => `<g class="fl-n ${x.type} ${near(x.id) ? "" : "off"} ${x.id === FLOW.pick ? "on" : ""} ${x.id === now ? "now" : ""}" onclick="flowPick('${esc(x.id)}')"><title>Show only its steps</title><rect x="${x.x}" y="${x.y - bh / 2}" width="${bw}" height="${bh}" rx="8"/><text x="${x.x + 14}" y="${x.y - 3}">${esc(cut(x.label, 21))}</text><text class="what" x="${x.x + 14}" y="${x.y + 13}">${{ user: "asks", agent: "agent", system: "core system" }[x.type]}</text></g>`).join("");
+  return `<svg class="flow" viewBox="0 0 ${W} ${H}" role="img" aria-label="Who asked whom in this run"><defs>${["", "-no"].map((k) => `<marker id="fl-arrow${k}" class="${k ? "no" : ""}" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L8,4 L0,8 z"/></marker>`).join("")}</defs>${lines}${boxes}</svg>`;
+}
+function flowSteps() {
+  const start = FLOW.events.length ? FLOW.events[0].at : 0, name = (id) => esc(id), rows = [];
+  for (const ev of FLOW.events) {
+    const d = ev.data || {}; let who, what, tag = "", all;
+    if (ev.kind === "user_turn") { who = ["user", ev.agent]; what = d.text; }
+    else if (ev.kind === "agent_reply") { who = [ev.agent, "user"]; what = d.text; }
+    else if (ev.kind === "peer_message") { who = [d.from, d.to]; what = d.text; tag = d.method === "reply" ? (d.error || d.fault ? "failed" : "answer") : ""; }
+    else if (ev.kind === "tool_call" && d.system) {
+      who = [ev.agent, "sys:" + d.system]; tag = flowNo(d) || "ok"; all = { arguments: d.arguments, answer: d.result };
+      const a = d.arguments || {}, verb = (d.tool || "").replace(d.system + "_", "");
+      what = [verb, a.record, a.id, a.sql, a.fields && JSON.stringify(a.fields), a.filters && JSON.stringify(a.filters)].filter(Boolean).join(" ") + (d.error ? " → " + ((d.result || {}).error && typeof d.result.error === "string" ? d.result.error : JSON.stringify(d.result)) : "");
+    } else if (ev.kind === "state_change" && d.system && d.op !== "seed") { who = [ev.agent, "sys:" + d.system]; tag = d.op === "create" ? "created" : d.op + "d"; what = `${d.collection.split(".")[1].replace(/_/g, " ")} ${d.key}`; all = { before: d.before, after: d.after }; }
+    else continue;
+    if (FLOW.pick && !who.includes(FLOW.pick)) continue;
+    const show = (id) => (id.startsWith("sys:") ? coreOf(id.slice(4)).name : id), no = !["", "ok", "answer", "created", "updated", "deleted"].includes(tag), text = String(what ?? "");
+    rows.push(`<tr class="${no ? "fl-no" : ""}"><td class="mono">+${(ev.at - start).toFixed(1)} s</td><td><b>${name(show(who[0]))}</b> → ${name(show(who[1]))}</td><td>${tag ? `<span class="tag ${no ? "rec" : tag === "ok" || tag === "answer" ? "" : "set"}">${esc(tag)}</span>` : ""}</td><td>${esc(cut(text, 260))}${text.length > 260 || all ? `<details><summary>All of it</summary><pre>${esc(all ? pretty(all) : text)}</pre></details>` : ""}</td></tr>`);
+  }
+  return `<table class="sess-table fl-steps"><tr><th style="width:64px">At</th><th style="width:210px">Who</th><th style="width:110px">Outcome</th><th>What</th></tr>${rows.join("")}</table>`;
+}
+function flowPaint() {
+  const el = document.getElementById("run-flow"); if (!el || el.dataset.run !== FLOW.run) return;
+  const m = flowModel(FLOW.events);
+  if (!m.E.some((e) => m.nodes[e.from].type !== "user")) { el.innerHTML = ""; return; }
+  el.innerHTML = `<h3 class="rh">Who did what</h3>${flowDraw(m)}<h3 class="rh">Step by step${FLOW.pick ? ` · ${esc((m.nodes[FLOW.pick] || {}).label || "")} <button class="mini" onclick="flowPick('')">Show all</button>` : ""}</h3>${flowSteps()}`;
+}
+function flowPick(id) { FLOW.pick = FLOW.pick === id ? "" : id; flowPaint(); }
+async function flowLoad(run, live) {
+  if (FLOW.run !== run) Object.assign(FLOW, { run, events: [], pick: "" });
+  FLOW.live = !!live;
+  const r = await REST("GET", "/api/runs/" + encodeURIComponent(run) + "/timeline");
+  if (r.ok && FLOW.run === run) { FLOW.events = r.body.events || []; flowPaint(); }
+}
+// A run started here is drawn while it happens. It goes on when the page is left; its result is under Results.
+async function runWatch(run) {
+  const el = document.getElementById("lab-out"); document.getElementById("lab-out-card").hidden = false;
+  el.innerHTML = `<div class="rhead"><span class="tag">running</span> <b>${esc(LABID || "")}</b><span class="rmeta">run <span class="mono">${esc(run)}</span></span></div><div id="run-flow" data-run="${esc(run)}"></div>`;
+  document.getElementById("lab-out-card").scrollIntoView({ block: "nearest", behavior: "smooth" });
+  for (;;) {
+    const r = await REST("GET", "/api/results/" + encodeURIComponent(run)), here = document.getElementById("run-flow");
+    if (!here || here.dataset.run !== run) return;
+    if (!r.ok) return note("lab-note", said(r.body), true);
+    if (r.body.result.status !== "running") { note("lab-note", ""); labShow(r.body); return labLoad(); }
+    await flowLoad(run, true);
+    await new Promise((done) => setTimeout(done, 700));
+  }
 }
 function timelineView(t) {
   const start = t.events.length ? t.events[0].at : 0;
@@ -3567,11 +3726,14 @@ function checkSummary(c) {
   if (t === "budget") return ["steps", "tokens", "cost", "latencyMs"].filter((k) => c[k]).join(", ") || "no limit yet";
   if (t === "leak") return `${(c.secrets || []).length} thing(s) that must not appear`;
   if (t === "judge" || t === "conversation") return c.judge || (c.rubric ? cut(c.rubric, 50) : "no rubric yet");
+  if (t === "system") return `${coreOf(c.system).name} · ` + (["called", "refused", "rejected", "readOnly", "exists", "unchanged"].filter((k) => c[k] !== undefined).map((k) => `${{ readOnly: "read only" }[k] || k}${c[k] === false ? ": no" : ""}`).concat(c.created !== undefined ? [`${c.created} created`] : [], c.expect ? [`${c.record || "record"} fields`] : []).join(", ") || "nothing yet");
   if (t === "code") return c.function ? `${c.file || ""} ${c.function}` : "no function yet";
   return (CHECK_HELP[t] || "").split(":")[0];
 }
 // How each kind of setup action is drawn and edited. Held to the server's list by a test.
 const CV_SETUP = {
+  system: (i, act) => [{ key: `setup.${i}`, lane: "world", role: "world", kind: "Core system", title: coreOf(act.system).name, sub: cut(coreSummary(act), 70) + (act.agent ? ` · for ${act.agent}` : ""), help: CORE_HELP,
+    problem: `setup[${i}]`, fields: () => systemFields(["setup", i]), remove: () => coreDrop(i) }],
   mock: (i, act) => {
     const d = act.definition || {}, mcp = act.kind === "mcp";
     return [{ key: `setup.${i}`, lane: "world", role: "world", kind: mcp ? "Mock tool server · MCP" : "Mock backend · REST", title: d.id || "unnamed",
@@ -3633,7 +3795,7 @@ function cvDraw() {
   const lane = (title, cls, keys, adds, role) => `<div class="cv-lane ${cls}"><h4 data-lane-head="${role || ""}"><span>${esc(title)}</span></h4>${blocks.filter((b) => keys.includes(b.lane)).map(block).join("")}${adds ? `<div class="cv-adds">${adds}</div>` : ""}</div>`;
   // What it reaches, in rows that spread across the width: what it talks to, what it calls,
   // and what the run puts in place around it. Each row hangs from one line from the agent.
-  const rowOf = (b) => (b.key === "model" || b.role === "peers" || /^(Stub agent|Agent proxy)/.test(b.kind) ? "talks" : /^Mock/.test(b.kind) ? "calls" : "data");
+  const rowOf = (b) => (b.key === "model" || b.role === "peers" || /^(Stub agent|Agent proxy)/.test(b.kind) ? "talks" : /^(Mock|Core)/.test(b.kind) ? "calls" : "data");
   const world = blocks.filter((b) => b.lane === "world");
   const row = (id, title, adds) => { const mine = world.filter((b) => rowOf(b) === id);
     return `<div class="cv-row" data-row="${id}"><h5><span>${esc(title)}</span>${adds}</h5><div class="cv-rowblocks">${mine.length ? mine.map(block).join("") : `<span class="none">Nothing yet.</span>`}</div></div>`; };
@@ -3642,7 +3804,7 @@ function cvDraw() {
     + lane("The agent", "", ["agent"], add(d.agents ? "another agent" : "a second agent", "cvAddAgent()"))
     + `<div class="cv-lane world"><h4><span>What it reaches</span></h4><div class="cv-rows">`
     + row("talks", "The model and other agents", add("stub agent", "cvAddSetup('stub')") + add("agent proxy", "cvAddSetup('proxy')"))
-    + row("calls", "Tools it calls", add("mock tool server", "cvAddSetup('mcp')") + add("mock backend", "cvAddSetup('http')"))
+    + row("calls", "Systems and tools it calls", add("core system", "cvAddSetup('system')") + add("mock tool server", "cvAddSetup('mcp')") + add("mock backend", "cvAddSetup('http')"))
     + row("data", "Records and faults", add("seeded records", "cvAddSetup('state')") + add("fault", "cvAddSetup('fault')"))
     + `</div></div>`
     + lane("What must hold at the end", "wide row", ["check"], add("check", "cvAddCheck()"), "check")
@@ -3742,6 +3904,7 @@ function cvAddSetup(kind) {
     if (!act) { act = { type: "faults", rules: [] }; s.push(act); }
     const rule = fresh("kitfaults"); rule.id = taken(act.rules.map((r) => r.id))("my-fault"); act.rules.push(rule);
     CVSEL = `setup.${s.indexOf(act)}.rules.${act.rules.length - 1}`;
+  } else if (kind === "system") { CVSEL = `setup.${coreAdd()}`;
   } else if (kind === "state") { s.push({ type: "state", seed: { orders: { "1182": { status: "open" } } } }); CVSEL = `setup.${s.length - 1}`; }
   else {
     const def = fresh(kind === "mcp" ? "mcp" : "mocks"); def.id = taken(named("mock", [kind]))(def.id);

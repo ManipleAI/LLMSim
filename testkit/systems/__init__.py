@@ -21,7 +21,7 @@ import urllib.parse
 
 from .. import core, rest_area, route
 from ..core import fail, ok
-from . import data, dialects, engine, query, tools
+from . import data, dialects, engine, query, runs, tools
 from .catalogue import SYSTEMS, WAREHOUSES, scopes_of
 from .engine import Refused
 
@@ -41,6 +41,13 @@ def _endpoint(handler, method, path, rest, raw):
     if system not in SYSTEMS:
         return core.reply_json(handler, 404, {"error": "There is no simulated system called %s. There is: %s" % (system, ", ".join(SYSTEMS))})
     tail = "/" + urllib.parse.unquote(tail.split("?")[0]).rstrip("/")
+    try:
+        return _serve(handler, system, method, tail, raw)
+    finally:
+        engine.leave()                # the thread serves other requests, which are not this run's
+
+
+def _serve(handler, system, method, tail, raw):
     if tail == "/mcp":
         return _mcp(handler, system, method, raw)
     if tail == SYSTEMS[system]["authorize"]:
@@ -72,7 +79,7 @@ def _cors(origin):
 def _door(handler, system, method, tail, raw):
     """The system's own REST interface: the token endpoint, then everything a signed-in account asks."""
     via = "browser" if handler.headers.get("Origin") else "rest"
-    started, account, split = time.time(), None, urllib.parse.urlsplit(handler.path)
+    started, account, split, denied = time.time(), None, urllib.parse.urlsplit(handler.path), ""
     said = "%s %s%s" % (method, tail, "?" + urllib.parse.unquote_plus(split.query) if split.query else "")
     ask, outcome, detail = None, "ok", ""
     try:
@@ -81,7 +88,7 @@ def _door(handler, system, method, tail, raw):
             if method != "POST":
                 raise Refused("method", "POST the client credentials here.")
             try:
-                account, payload = dialects.token_request(system, handler.headers, raw)
+                account, payload = runs.token(handler, system) or dialects.token_request(system, handler.headers, raw)
             except Refused as exc:
                 # OAuth has its own error shape, the same at every vendor.
                 status = 401 if exc.kind == "unauthenticated" else 400
@@ -93,7 +100,7 @@ def _door(handler, system, method, tail, raw):
                 payload.pop("expires_in")
             engine.note(system, account, via, said, "", 200, "ok", "Signed in as a person" if engine.is_person(account) else "Signed in", _ms(started))
             return core.reply_json(handler, 200, payload, {"Cache-Control": "no-store"})
-        account = dialects.sign_in(system, handler.headers, "rest")
+        account = runs.sign_in(handler, system, "rest")
         engine.meet_fault(system)
         ask = dialects.Ask(system, method, tail, urllib.parse.parse_qs(split.query, keep_blank_values=True), handler.headers, raw, _root(handler, system), account)
         payload = dialects.DIALECTS[system](ask)
@@ -106,10 +113,11 @@ def _door(handler, system, method, tail, raw):
             headers = dict(ask.out, **headers)
             headers.pop("Content-Type", None)
             ask.object = ask.object or exc.extra.get("object", "")
-        outcome, detail = OUTCOME.get(exc.kind, "error"), exc.message
+        outcome, detail, denied = OUTCOME.get(exc.kind, "error"), exc.message, runs.no(exc)
     if raw and method == "POST" and ask and not tail.endswith(("/token",)):
         said += " " + _statement(raw)
     engine.note(system, account, via, said.strip(), ask.object if ask else "", status, outcome, detail, _ms(started))
+    runs.saw(system, "%s %s" % (method, tail), {"query": dict(urllib.parse.parse_qsl(split.query)), "body": _sent(raw)}, payload, status, status >= 400, denied, ask.object if ask else "", via, _ms(started))
     if payload is None:
         return core.reply_raw(handler, status, b"", "application/json", headers)
     ctype = headers.pop("Content-Type", None)
@@ -191,6 +199,13 @@ def _authorize(handler, system, method, raw):
     return _page(handler, 401 if problem else 200, system, body)
 
 
+def _sent(raw):
+    try:
+        return json.loads(raw) if raw else None
+    except ValueError:
+        return raw.decode("utf-8", "replace")[:2000]
+
+
 def _statement(raw):
     """What a body asks, for the activity page: a query's text, or the record sent."""
     try:
@@ -213,7 +228,7 @@ def _mcp(handler, system, method, raw):
     except ValueError:
         return core.reply_json(handler, 400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
     try:
-        account = dialects.sign_in(system, handler.headers, "mcp")
+        account = runs.sign_in(handler, system, "mcp")
     except Refused as exc:
         engine.note(system, exc.extra.get("account"), "mcp", _asked(message), "", 401, "refused", exc.message, _ms(started))
         return core.reply_json(handler, 401, {"jsonrpc": "2.0", "id": None, "error": {"code": -32001, "message": exc.message}}, {"WWW-Authenticate": 'Bearer realm="%s"' % system})
@@ -266,8 +281,10 @@ def _answer(system, account, m):
         obj, out = tools.call(account, name, args)
     except Refused as exc:
         engine.note(system, account, "mcp", said.strip(), exc.extra.get("object", ""), dialects.STATUS[exc.kind], OUTCOME.get(exc.kind, "error"), exc.message, _ms(started))
+        runs.saw(system, name, args, {"error": exc.message}, dialects.STATUS[exc.kind], True, runs.no(exc), exc.extra.get("object", ""), "mcp", _ms(started))
         return result({"content": [{"type": "text", "text": exc.message}], "isError": True})
     engine.note(system, account, "mcp", said.strip(), obj, 200, "ok", "", _ms(started))
+    runs.saw(system, name, args, out, 200, False, "", obj, "mcp", _ms(started))
     return result({"content": [{"type": "text", "text": engine.dumps(out)}], "structuredContent": out, "isError": False})
 
 

@@ -4,6 +4,7 @@
   mock     bring a mock MCP server or backend for this run only
   peer     bring a stub agent, or a proxy to a real one, for this run only
   faults   bring tool or peer faults for this run only
+  system   give the agent a core system, on its own copy of the records (systems/runs.py)
 
 Everything installed is installed for ONE run: it is found by the run's id, and removed with it.
 """

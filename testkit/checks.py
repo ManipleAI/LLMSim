@@ -94,7 +94,13 @@ class RunCtx:
         """The records the run's fake backends held when it was judged, {collection: {key: record}}."""
         if "state" not in self.__dict__:
             from . import fakes
-            self.__dict__["state"] = fakes.snapshot(self.run)
+            snap = self.__dict__["state"] = fakes.snapshot(self.run)
+            for e in self.of("state_change"):         # and the core systems' records this run changed
+                d = e["data"]
+                if d.get("system") and d.get("after") is None:
+                    snap.get(d["collection"], {}).pop(d["key"], None)
+                elif d.get("system"):
+                    snap.setdefault(d["collection"], {})[d["key"]] = d["after"]
         return self.__dict__["state"]
 
     def view(self):

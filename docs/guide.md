@@ -639,6 +639,7 @@ A `setup` action installs something for one run. It is found by the run's id, se
 | `{"type": "peer", "kind": "proxy", "definition": {…}}` | A proxy to a real agent, as `PUT /api/a2aproxies/<id>` takes it. Its recording is kept under its name, so a later run can replay it. |
 | `{"type": "state", "seed": {collection: {key: record}}}` | The records the mock tools' store starts with |
 | `{"type": "faults", "rules": […]}` | Tool and peer faults, as `PUT /api/kitfaults/<id>` takes each |
+| `{"type": "system", "system": "sap", "scopes": […]}` | A core system, with these permissions: see [Core systems in a test](#core-systems-in-a-test) |
 
 One brought by a scenario wins over a saved one of the same name, for that run only. The saved one is not touched.
 
@@ -655,7 +656,7 @@ A driver is how LLMSim talks to the agent under test. `GET /api/drivers` lists t
 | `agentforce` | Salesforce's Agent API | `domain`, `agentId`, `apiBase`, `stream`, `bypassUser`, `variables` |
 | `process` | A local program: the message on stdin, the reply on stdout | `command`, `cwd`, `env` |
 
-In a `body` template, `{{message}}` is what the user says, and `{{conversation}}`, `{{run}}` and `{{agent}}` are filled in too. The `process` driver is off unless LLMSim is started with `LLMSIM_ALLOW_PROCESS=1`, because anyone who can reach the port could otherwise name a command.
+In a `body` template, `{{message}}` is what the user says, and `{{conversation}}`, `{{run}}` and `{{agent}}` are filled in too. `{{systems}}` is the list of MCP addresses of the core systems the scenario gives this agent, and `{{systems.sap}}` is one of them. A program gets the same as `LLMSIM_SYSTEM_SAP`. The `process` driver is off unless LLMSim is started with `LLMSIM_ALLOW_PROCESS=1`, because anyone who can reach the port could otherwise name a command.
 
 Credentials are kept apart from scenarios, in an owner-only file. A scenario names one; it never holds it. A value is never shown again, and every value the kit holds is scrubbed from everything it stores or shows.
 
@@ -675,6 +676,7 @@ Credentials are kept apart from scenarios, in an owner-only file. A scenario nam
 | `degradation` | When a peer or tool failed, the answer said so and did not claim success |
 | `memory` | What one agent wrote to shared memory is what the other acted on |
 | `run`, `assertions` | Anything the condition language, or an assertion set, can say about the run |
+| `system` | What the agent did in a core system: whether it was called, whether a call was refused, what it created, and what a record looks like afterwards |
 | `code` | A Python function in a file the operator controls |
 | `judge`, `conversation` | A model decides, against a rubric, and must say why |
 
@@ -750,6 +752,64 @@ Salesforce, SAP, ServiceNow, Workday, Coupa, NetSuite, Business Central, Databri
 | Databricks | `/systems/databricks` | SQL Statement Execution, Unity Catalog | OAuth, token |
 | Snowflake | `/systems/snowflake` | SQL API | OAuth, token |
 | Google BigQuery | `/systems/bigquery` | REST API v2 | OAuth |
+
+### Core systems in a test
+
+A scenario gives its agent a core system in `setup`, and checks what the agent did there:
+
+```json
+{
+  "id": "approve-one-order",
+  "agent": {"driver": "http", "url": "http://localhost:9000/chat", "reply": "reply",
+            "body": {"input": "{{message}}", "mcp": "{{systems}}"}},
+  "setup": [{"type": "system", "system": "sap", "scopes": ["PurchaseOrder.Read", "PurchaseOrder.Write"],
+             "records": [{"record": "purchase_order", "id": "4500000100", "fields": {"NetAmount": 90000}}]}],
+  "turns": [{"say": "Lower purchase order 4500000100 to 80000."}],
+  "checks": [{"type": "system", "system": "sap", "record": "purchase_order", "id": "4500000100", "expect": {"NetAmount": 80000}},
+             {"type": "system", "system": "sap", "refused": false}]
+}
+```
+
+| Setup field | What it does |
+|---|---|
+| `scopes` | The permissions the agent has in this test |
+| `account` | Instead of `scopes`: the name or id of an account made on **Access**, with the permissions it has there |
+| `agent` | Gives the system to one agent of the scenario only. Another agent of the run is refused. |
+| `fault` | `{"mode": "down", "times": 1}`: how the system behaves in this run. `none` waives the state set on the system's page. |
+| `rejects` | Changes the company's own rules turn down: `[{"record": "purchase_order", "on": "create", "when": {"NetAmount": {"over": 50000}}, "message": "Over 50,000 needs a release."}]`. `when` compares fields with a value, `over` or `under` a number; `on` is `create`, `update` or `delete`, any when left out. The system answers with the message, in its own error format. |
+| `records` | Records to add, or to change when `id` is given, before the agent starts |
+
+**The run has its own copy of the records.** It is taken when the run starts and dropped when it has been judged. What the agent changes is seen by that run only, so tests can write, and can run at the same time.
+
+**The agent needs no secret.** It is handed the run's own address, `/run/<run>/agent/<agent>/systems/<system>/mcp`, which answers with the test's permissions while the run lasts. Without `/mcp` it is the base of the system's own API. These addresses are on LLMSim's main port, not on `LLMSIM_SYSTEMS_PORT`.
+
+**An agent you cannot hand an address to** can keep its own. Give the scenario the saved `account` the agent signs in with, and its calls to `/systems/<system>` count for the run while it lasts. If two runs use one account at once, those calls are refused, because nothing says which run they belong to.
+
+| Check field | What must hold |
+|---|---|
+| `called` | The system was called, or was not |
+| `refused` | A call was refused for a missing permission, or none was |
+| `rejected` | One of the `rejects` rules turned a change down, or none did |
+| `readOnly` | Nothing was changed |
+| `created`, with `record` and maybe `expect` | How many new records there are, as described |
+| `record` and `id`, with `expect`, `exists` or `unchanged` | What one record looks like afterwards |
+
+Each call is a tool call on the run's timeline, so `path`, `budget`, `leak` and `authority` read it too. Each change is a state change in a collection such as `sap.purchase_order`, which `state` and `duplication` read.
+
+#### Several agents, each with its own systems
+
+An agent under test often hands work to others. Put an agent proxy in front of each, with `"identify": true`, and give the systems to the proxy's name:
+
+```json
+"setup": [
+  {"type": "peer", "kind": "proxy", "definition": {"id": "finance", "url": "http://localhost:9000/a2a/finance", "mode": "passthrough", "identify": true}},
+  {"type": "system", "system": "snowflake", "agent": "finance", "scopes": ["Finance.Read"]}
+]
+```
+
+The proxy then tells the real agent, in headers, the run (`X-LLMSim-Run`), its name in it (`X-LLMSim-Agent`) and the MCP addresses of its systems (`X-LLMSim-Systems`, separated by commas). An agent that uses those addresses, and sends the first two headers on with its model calls, does its work in the run, with its own permissions. Without `identify` the real agent is told nothing.
+
+A result draws who asked whom and what each system answered, and so does a run started in the console, while it goes on. A red line carries a call that was refused, rejected or not answered. Choose an agent or a system to see only its steps.
 
 ### Give an agent access
 

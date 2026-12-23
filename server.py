@@ -6962,6 +6962,8 @@ SYSTEMS_PORT = int(os.environ.get("LLMSIM_SYSTEMS_PORT") or 0)
 
 
 class SystemsHandler(Handler):
+    signs_in = True               # naming a test run is not a sign-in here, as it is on the main port
+
     def _systems_only(self, answer):
         path = self.path.split("?")[0]
         if path == "/healthz" and self.command == "GET":

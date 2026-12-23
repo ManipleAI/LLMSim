@@ -12,3 +12,5 @@ llmsim/last-run.json
 data-otel/
 workspace-otel/
 llmsim/capabilities-report.json
+llmsim/core-systems-report.json
+llmsim/company-report.json

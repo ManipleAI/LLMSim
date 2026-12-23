@@ -23,6 +23,7 @@ import traceback
 
 from . import agents, checks, core, drivers, fakes, ordering, runtime, scenario as scn, timeline
 from .store import store
+from .systems import runs as systems_runs
 
 JOBS = {}                       # run -> result, while it is running
 _LOCK = threading.Lock()
@@ -56,6 +57,7 @@ class RunCtx:
         out = dict(urls["agents"][agent])
         out["self"] = "http://" + self.base_host
         out["run"] = urls["baseUrls"]
+        out["systems"] = systems_runs.addresses(self.base_host, self.run, agent)
         return out
 
 
@@ -190,8 +192,12 @@ def run_scenario(scenario, options=None, base_host="localhost:8099"):
                 result.setdefault("warnings", []).append("cleanup: %s" % exc)
     _judge(ctx, result)
     result["state"] = fakes.snapshot(run)
+    systems = systems_runs.summary(scenario, run)
+    if systems:
+        result["systems"] = systems
     if not options.get("keepState"):
         fakes.purge(run)
+    systems_runs.purge(run)
     result["finishedAt"] = time.time()
     result["durationS"] = round(result["finishedAt"] - started, 3)
     result["status"] = "done"

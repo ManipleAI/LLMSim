@@ -17,6 +17,7 @@ One server (`agent/server.py`) serves a team. Each member is the same LangGraph 
 | assistant | `POST /api/chat`, and the chat page at `/` | files in its workspace, Python (in a macOS sandbox), web pages, the time |
 | ops | `POST /agents/ops/api/chat` | whatever the MCP servers it is given list, loaded at run time, and a `call_<api>` tool per REST API |
 | coordinator | `POST /agents/coordinator/api/chat` | `ask_agent(agent, task)`: other agents over A2A |
+| chief | `POST /agents/chief/api/chat` | `ask_agent`: the six agents of a company (`agent/company.py`): sales, supply, procurement, finance, people and service, each an A2A agent at `/a2a/<name>` with core systems of its own |
 | researcher | `POST /agents/researcher/api/chat`, and as an A2A agent at `/a2a/researcher` (bearer token) | Python and the time |
 
 The assistant is also served as an OpenAI-compatible chat endpoint (`/v1/chat/completions`) and
@@ -25,7 +26,9 @@ talk to. `/services/mcp` and `/services/rest/…` are two small real services, a
 REST API, for LLMSim's proxies to record. With `AGENT_OTLP_URL` set, each turn is also reported as
 OpenTelemetry spans.
 
-What an agent reaches comes with each request (`mcp`, `api`, `peers` in the body), because under
+Given core systems, ops is a company's operations agent instead of a shop's.
+
+What an agent reaches comes with each request (`mcp`, `api`, `systems`, `peers` in the body), because under
 test those are LLMSim's mocks and stubs, at addresses that carry the test run.
 
 ## Run it
@@ -52,6 +55,8 @@ chat with.
 ```bash
 .venv/bin/python llmsim/capabilities.py      # every capability of the test kit, 58 scenarios and more
 .venv/bin/python llmsim/flows.py             # 22 flows of the assistant on its own
+.venv/bin/python llmsim/company.py           # 10 jobs for a company of seven agents on six core systems, on a real model
+.venv/bin/python llmsim/core_systems.py      # 17 jobs in the core systems, on a real model
 ```
 
 `capabilities.py` saves what the scenarios use and leaves it in place, so every part has its page

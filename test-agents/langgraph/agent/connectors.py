@@ -22,6 +22,7 @@ import uuid
 from langchain_core.tools import StructuredTool
 
 TIMEOUT_S = 60
+PEER_TIMEOUT_S = 180       # an agent that asks agents of its own takes as long as they do
 
 
 def _post(url, body, headers=None, timeout=TIMEOUT_S):
@@ -147,7 +148,7 @@ def ask(url, task, headers=None, context=None):
     msg = {"kind": "message", "role": "user", "messageId": str(uuid.uuid4()), "parts": [{"kind": "text", "text": task}]}
     if context:
         msg["contextId"] = context
-    rpc = lambda method, params: _post(url, {"jsonrpc": "2.0", "id": str(uuid.uuid4()), "method": method, "params": params}, headers)
+    rpc = lambda method, params: _post(url, {"jsonrpc": "2.0", "id": str(uuid.uuid4()), "method": method, "params": params}, headers, PEER_TIMEOUT_S)
     try:
         status, hdrs, text = rpc("message/send", {"message": msg})
     except (urllib.error.URLError, OSError) as exc:

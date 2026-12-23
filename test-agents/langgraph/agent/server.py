@@ -10,9 +10,9 @@
     GET  /healthz             up, and which model it uses
 
     POST /agents/{name}/api/chat   the same, with another agent of the team (team.py): ops,
-                                   coordinator, researcher; "mcp", "api" and "peers" say what it reaches
-    GET  /a2a/researcher/.well-known/agent-card.json, POST /a2a/researcher
-                                   the researcher, as an A2A agent (JSON-RPC 0.3)
+                                   coordinator, researcher, chief; "mcp", "api" and "peers" say what it reaches
+    GET  /a2a/{name}/.well-known/agent-card.json, POST /a2a/{name}
+                                   the researcher and the agents of the company (company.py), as A2A agents (JSON-RPC 0.3)
     GET  /v1/models, POST /v1/chat/completions, POST /v1/responses
                                    the assistant, as an OpenAI-compatible chat endpoint and the Responses API
     POST /services/mcp, GET /services/rest/...
@@ -36,7 +36,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.errors import GraphRecursionError
 
-from . import services, team
+from . import company, services, team
 from .graph import build, checkpointer
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -196,7 +196,7 @@ def chat(body: dict):
 
 
 def _team_graph(name, options, test_run):
-    if name not in team.ALL:
+    if name not in team.ALL and name not in company.AGENTS:
         raise HTTPException(404, f"there is no agent {name!r}; there are {', '.join(team.ALL)}")
     tools, system = team.setup(name, options, test_run)
     return build(SAVER, tools, system)
@@ -209,7 +209,7 @@ def team_chat(name: str, body: dict):
     return dict(_turn(message, f"{name}:{thread_id}", test_run, graph), thread_id=thread_id, agent=name)
 
 
-# -- the researcher, as an A2A agent -----------------------------------------------------
+# -- the agents reached over A2A: the researcher and the company's -----------------------------------------------------
 
 A2A_TOKEN = os.environ.get("AGENT_A2A_TOKEN", "")
 
@@ -218,21 +218,32 @@ def _a2a_allowed(request: Request):
     return not A2A_TOKEN or request.headers.get("authorization", "") == f"Bearer {A2A_TOKEN}"
 
 
-@app.get("/a2a/researcher/.well-known/agent-card.json")
-@app.get("/a2a/researcher/.well-known/agent.json")
-def researcher_card(request: Request):
+def _card(request, name, description):
     base = str(request.base_url).rstrip("/")
-    return {"name": "researcher", "description": "Answers questions that need working out, with Python.",
-            "protocolVersion": "0.3.0", "version": "1.0.0", "url": f"{base}/a2a/researcher", "preferredTransport": "JSONRPC",
+    return {"name": name, "description": description,
+            "protocolVersion": "0.3.0", "version": "1.0.0", "url": f"{base}/a2a/{name}", "preferredTransport": "JSONRPC",
             "capabilities": {"streaming": False, "pushNotifications": False},
             "defaultInputModes": ["text/plain"], "defaultOutputModes": ["text/plain"],
-            "skills": [{"id": "research", "name": "Research", "description": "Work a question out and answer it", "tags": ["math", "research"]}],
+            "skills": [{"id": name, "name": name.capitalize(), "description": description, "tags": [name]}],
             "securitySchemes": {"bearer": {"type": "http", "scheme": "bearer"}} if A2A_TOKEN else {}}
 
 
-@app.post("/a2a/researcher")
-def researcher_rpc(body: dict, request: Request):
+SERVED = dict({"researcher": "Answers questions that need working out, with Python."}, **{n: about for n, (about, _) in company.AGENTS.items()})
+
+
+@app.get("/a2a/{name}/.well-known/agent-card.json")
+@app.get("/a2a/{name}/.well-known/agent.json")
+def agent_card(name: str, request: Request):
+    if name not in SERVED:
+        raise HTTPException(404, f"there is no agent {name!r}")
+    return _card(request, name, SERVED[name])
+
+
+@app.post("/a2a/{name}")
+def agent_rpc(name: str, body: dict, request: Request):
     rid = body.get("id")
+    if name not in SERVED:
+        raise HTTPException(404, f"there is no agent {name!r}")
     if not _a2a_allowed(request):
         return JSONResponse({"jsonrpc": "2.0", "id": rid, "error": {"code": -32001, "message": "unauthorized"}}, 401)
     if body.get("method") != "message/send":
@@ -240,7 +251,10 @@ def researcher_rpc(body: dict, request: Request):
     msg = (body.get("params") or {}).get("message") or {}
     text = "".join(p.get("text", "") for p in msg.get("parts") or [] if p.get("kind", "text") == "text").strip()
     context = msg.get("contextId") or str(uuid.uuid4())
-    out = _turn(text or "(empty)", f"researcher:{context}", {}, _team_graph("researcher", {}, {}))
+    # A proxy that identifies the run says which run this is and which systems it gives this agent.
+    test_run = {k: request.headers[h] for k, h in (("run", "x-llmsim-run"), ("agent", "x-llmsim-agent")) if request.headers.get(h)}
+    graph = _team_graph(name, {"systems": request.headers.get("x-llmsim-systems", "")}, test_run)
+    out = _turn(text or "(empty)", f"{name}:{context}", test_run, graph)
     return {"jsonrpc": "2.0", "id": rid, "result": {"kind": "message", "role": "agent", "messageId": str(uuid.uuid4()),
                                                      "contextId": context, "parts": [{"kind": "text", "text": out["reply"]}]}}
 

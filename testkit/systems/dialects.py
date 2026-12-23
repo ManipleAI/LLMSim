@@ -268,7 +268,7 @@ def sap(a):
         a.use(obj, "Write")
         if a.headers.get("X-CSRF-Token") != engine._hash("csrf:" + a.account["id"])[:24]:
             a.out["X-CSRF-Token"] = "Required"
-            raise Refused("forbidden", "CSRF token validation failed", code="/IWFND/MED/CSRF")
+            raise Refused("forbidden", "CSRF token validation failed", code="/IWFND/MED/CSRF", permission=False)
         if a.method == "POST" and not key:
             a.status = 201
             return {"d": _sap(a, service, obj, engine.create("sap", obj, a.body()))}

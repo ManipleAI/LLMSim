@@ -1,4 +1,4 @@
-"""Core systems: the ten simulated enterprise systems, over both doors.
+"""Core systems: the thirteen simulated enterprise systems, over both doors.
 
 What is checked is what an agent platform relies on: each vendor's own shapes, that an account
 sees only what it was granted however it asks, that both doors agree, and that what was asked is
@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import kit  # noqa: E402
 
 PASSED, FAILED = [], []
-ALL = ("salesforce", "sap", "servicenow", "workday", "coupa", "netsuite", "businesscentral", "databricks", "snowflake", "bigquery")
+ALL = ("salesforce", "sap", "servicenow", "workday", "coupa", "netsuite", "businesscentral", "databricks", "snowflake", "bigquery", "claimcenter", "policycenter", "billingcenter")
 BC = "/v2.0/production/api/v2.0/companies(00000001-0000-4000-8000-00000000a001)"
 
 
@@ -48,7 +48,7 @@ class Systems:
 
     def token(self, system, account, secret):
         path = {"salesforce": "/services/oauth2/token", "sap": "/oauth/token", "servicenow": "/oauth_token.do", "workday": "/ccx/oauth2/company0/token", "coupa": "/oauth2/token",
-                "netsuite": "/services/rest/auth/oauth2/v1/token", "businesscentral": "/company0/oauth2/v2.0/token", "databricks": "/oidc/v1/token", "snowflake": "/oauth/token-request", "bigquery": "/token"}[system]
+                "netsuite": "/services/rest/auth/oauth2/v1/token", "businesscentral": "/company0/oauth2/v2.0/token", "databricks": "/oidc/v1/token", "snowflake": "/oauth/token-request", "bigquery": "/token"}.get(system, "/oauth2/default/v1/token")
         form = urllib.parse.urlencode({"grant_type": "client_credentials", "client_id": account["clientId"], "client_secret": secret})
         status, _, text = self.sim.call("POST", "/systems/%s%s" % (system, path), raw=form, headers={"Content-Type": "application/x-www-form-urlencoded"})
         return status, json.loads(text)
@@ -89,7 +89,7 @@ def everything(s, listing):
 
 def accounts(s):
     status, out = s.api("GET", "")
-    check("the ten systems are listed", status == 200 and tuple(x["id"] for x in out["systems"]) == ALL, out)
+    check("the thirteen systems are listed", status == 200 and tuple(x["id"] for x in out["systems"]) == ALL, out)
     check("each says where it answers", all(x["address"].endswith("/systems/" + x["id"]) and x["mcp"] == x["address"] + "/mcp" for x in out["systems"]))
     a, secret = s.account("sap", ["SAP.Invoice.Read", "SupplierInvoice.Read", "Customer.Read"])
     check("a permission is found by its other names and kept once", a["scopes"] == ["Invoice.Read", "BusinessPartner.Read"], a)
@@ -625,7 +625,7 @@ def operating(doors, s):
     everything_kept = json.dumps(s.api("GET", "/activity?limit=1000")[1])
     check("activity: no secret and no token is in it", not any(sec in everything_kept for sec in s.secrets.values()) and "simtok_" not in everything_kept and "client_secret" not in everything_kept)
     st, out = s.api("GET", "/sap")
-    check("console: a system's records and tools", st == 200 and len(out["system"]["objects"]) == 9 and len(out["system"]["tools"]) == 6 and out["system"]["objects"][0]["count"] == 20, out)
+    check("console: a system's records and tools", st == 200 and len(out["system"]["objects"]) == 10 and len(out["system"]["tools"]) == 6 and out["system"]["objects"][0]["count"] == 20, out)
     st, out = s.api("GET", "/sap/records/A_BusinessPartner?search=enterprise1")
     check("console: records are searched", out["total"] == 1 and "Enterprise1" in json.dumps(out["records"]), out)
     check("console: an unknown record is not found", s.api("GET", "/sap/records/nope")[0] == 404)
@@ -701,6 +701,70 @@ def address_of_their_own():
         sim.stop()
 
 
+def guidewire(doors, s):
+    """The insurer: Guidewire's envelope and filters, and one right answer for each customer across the systems."""
+    c, p, b = doors["claimcenter"], doors["policycenter"], doors["billingcenter"]
+    st, out = p.get("/rest/policy/v1/policies?filter=policyNumber:eq:MOT-100202")
+    one = out["data"][0]
+    check("guidewire: a list comes in its envelope", st == 200 and out["count"] == 1 and set(one) == {"attributes", "checksum", "links"} and one["attributes"]["status"] == {"code": "canceled", "name": "Canceled"}, out)
+    check("guidewire: a field without a value is left out", "cancellationDate" not in p.get("/rest/policy/v1/policies?filter=policyNumber:eq:MOT-100201")[1]["data"][0]["attributes"])
+    pid = one["attributes"]["id"]
+    st, out = p.get("/rest/policy/v1/policies/%s" % pid)
+    check("guidewire: a single record is an object", st == 200 and out["data"]["attributes"]["primaryInsured"] == "Bert Example", out)
+    st, out = p.get("/rest/policy/v1/policies/%s/coverages" % pid)
+    check("guidewire: money has a currency", st == 200 and out["count"] == 2 and out["data"][0]["attributes"]["deductibleAmount"] == {"amount": "300.00", "currency": "eur"}, out)
+    check("guidewire: what belongs to a record is not at the root", p.get("/rest/policy/v1/coverages")[0] == 404)
+    check("guidewire: nor under an unknown one", p.get("/rest/policy/v1/policies/pc:1/coverages")[0] == 404)
+    st, out = b.get("/rest/billing/v1/accounts?filter=delinquent:eq:true&includeTotal=true")
+    check("guidewire: who has not paid", out["total"] == 1 and out["data"][0]["attributes"]["policyNumber"] == "MOT-100202", out)
+    st, out = b.get("/rest/billing/v1/accounts/%s/invoices?sort=-dueDate" % out["data"][0]["attributes"]["id"])
+    check("guidewire: invoices of an account, the last first", [i["attributes"]["dueDate"] for i in out["data"]] == ["2026-11-01", "2026-10-01", "2026-09-01"], out)
+    st, out = c.get("/rest/claim/v1/claims?filter=policyNumber:eq:HOM-200302")
+    check("guidewire: closed claims are left out of a list", st == 200 and out["count"] == 0, out)
+    for said, n in (("filter=policyNumber:eq:HOM-200302&filter=state:in:open,closed", 3), ("filter=*none&filter=policyNumber:sw:HOM", 3), ("filter=*none&filter=lossDate:ge:2026-08-01", 2), ("filter=*none&filter=totalPaid:gt:3000&filter=insured:cn:Fay", 1), ("filter=*none&filter=assignedUser:eq:null", 6)):
+        out = c.get("/rest/claim/v1/claims?" + said)[1]
+        check("guidewire: %s" % said, out.get("count") == n, out)
+    check("guidewire: pages", c.get("/rest/claim/v1/claims?filter=*none&pageSize=2&pageOffset=6")[1]["count"] == 1)
+    for said in ("filter=nope:eq:1", "filter=state=open", "filter=totalPaid:gt:much", "sort=nope"):
+        st, out = c.get("/rest/claim/v1/claims?" + said)
+        check("guidewire: %s is refused in its words" % said, st == 400 and out["errorCode"] == "gw.api.rest.exceptions.BadInputException" and out["userMessage"], out)
+    claims = "/rest/claim/v1/claims"
+    st, made, _ = c.call("POST", claims, {"data": {"attributes": {"policyNumber": "MOT-100201", "insured": "Anna Example", "lossDate": "2026-12-14", "lossType": {"code": "auto"}, "lossCause": "Collision"}}})
+    a = made["data"]["attributes"]
+    check("guidewire: a new claim is a draft with a number", st == 201 and a["state"]["code"] == "draft" and a["claimNumber"] == "000-00-002008", made)
+    check("guidewire: submitting opens it, once", c.call("POST", "%s/%s/submit" % (claims, a["id"]), {})[1]["data"]["attributes"]["state"]["code"] == "open" and c.call("POST", "%s/%s/submit" % (claims, a["id"]), {})[0] == 400)
+    st, out, _ = c.call("POST", "%s/%s/reserves" % (claims, a["id"]), {"data": {"attributes": {"amount": {"amount": "3200.00", "currency": "eur"}, "costType": {"code": "claimcost"}}}})
+    check("guidewire: money is set aside below the claim", st == 201 and out["data"]["attributes"]["claimId"] == a["id"] and c.get("%s/%s/reserves" % (claims, a["id"]))[1]["count"] == 1, out)
+    check("guidewire: what is missing", c.call("POST", claims, {"data": {"attributes": {"insured": "x"}}})[0] == 400 and c.call("POST", claims, {"insured": "x"})[0] == 400)
+    check("guidewire: a claim cannot be opened by hand", c.call("PATCH", "%s/%s" % (claims, a["id"]), {"data": {"attributes": {"state": "closed"}}})[0] == 400)
+    check("guidewire: a claim is changed", c.call("PATCH", "%s/%s" % (claims, a["id"]), {"data": {"attributes": {"assignedUser": "Karin Adler"}}})[1]["data"]["attributes"]["assignedUser"] == "Karin Adler")
+    few = s.door("claimcenter", ["Claim.Read"])
+    check("guidewire: reading does not allow writing, nor the money", few.call("POST", claims, {"data": {"attributes": {"policyNumber": "x", "lossDate": "x"}}})[0] == 403 and few.get("%s/%s/reserves" % (claims, a["id"]))[0] == 403)
+
+    # one customer, seen by the others
+    st, out = doors["salesforce"].get("/services/data/v66.0/query?q=SELECT Name, IBAN_Ends_With__c FROM Policyholder__c WHERE Policy_Number__c = 'MOT-100203'")
+    iban = out["records"][0]["IBAN_Ends_With__c"]
+    st, out, _ = doors["snowflake"].call("POST", "/api/v2/statements", {"statement": "SELECT CUSTOMER_NAME FROM ANALYTICS.CLAIMS.CONTACT_DETAILS WHERE IBAN_ENDS_WITH = '%s' ORDER BY 1" % iban})
+    check("insurer: two customers share a bank account", st == 200 and out["data"] == [["Dirk Specimen"], ["Harro Specimen"]], out)
+    st, out, _ = doors["databricks"].call("POST", "/api/2.0/sql/statements", {"warehouse_id": "a1b2c3d4e5f60718", "statement": "SELECT day, hail_mm FROM main.claims.weather_daily WHERE region = 'North' AND hail_mm > 0"})
+    check("insurer: it hailed on one day only", out["result"]["data_array"] == [["2026-12-03", "30"]], out)
+    st, out = doors["workday"].get("/ccx/service/customreport2/company0/claims/Claims_Handlers?region=South&authorityLimit[gt]=50000")
+    check("insurer: who may decide about a large loss", [x["worker"] for x in out["Report_Entry"]] == ["Rosa Garnier"], out)
+    st, out = doors["coupa"].get("/api/repair_partners?status=active&service[contains]=repair&region=North")
+    check("insurer: repair companies with a contract", [x["name"] for x in out] == ["Enterprise41 Bodyworks", "Enterprise44 Roofing"], out)
+    sap, service = doors["sap"], "/sap/opu/odata/sap/YY1_CLAIMPAYMENT_CDS/YY1_ClaimPayment"
+    token = sap.call("GET", "/sap/opu/odata/sap/YY1_CLAIMPAYMENT_CDS/", headers={"X-CSRF-Token": "Fetch"})[2]["X-CSRF-Token"]
+    st, out, _ = sap.call("POST", service, {"ClaimNumber": a["claimNumber"], "Payee": "Anna Example", "IBANEndsWith": "4417", "PaymentAmount": 2700}, {"X-CSRF-Token": token})
+    check("insurer: a payment is made in SAP, and is open", st == 201 and out["d"]["PaymentID"] == "7000002" and out["d"]["PaymentStatus"] == "open" and out["d"]["Currency"] == "EUR", out)
+    st, out, _ = doors["salesforce"].call("POST", "/services/data/v66.0/sobjects/Customer_Letter__c", {"Policy_Number__c": "MOT-100201", "Subject__c": "Your claim", "Body__c": "Text"})
+    row = doors["salesforce"].get("/services/data/v66.0/sobjects/Customer_Letter__c/" + out["id"])[1]
+    check("insurer: a new letter is a draft with a number", row["Name"] == "LET-0002" and row["Status__c"] == "Draft", row)
+    st, out, _ = doors["servicenow"].call("POST", "/api/now/table/u_fraud_case", {"u_title": "x", "u_reason": "y"})
+    check("insurer: a file is opened", out["result"]["number"] == "FRD0001002", out)
+    bad, got = doors["claimcenter"].tool("search", record="claim", filters=[{"field": "policyNumber", "value": "MOT-100201"}])
+    check("insurer: agents reach the same over MCP", not bad and got["total"] == 2, got)
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         sim = kit.Sim(workdir=tmp).start()
@@ -713,6 +777,7 @@ def main():
             for fn in (salesforce, sap, servicenow, workday, coupa, netsuite, businesscentral):
                 fn(doors[fn.__name__], s)
             warehouses(doors, s)
+            guidewire(doors, s)
             s.api("POST", "/sap/reset")
             s.api("POST", "/salesforce/reset")
             mcp(doors, s)

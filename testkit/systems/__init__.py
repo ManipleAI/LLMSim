@@ -1,4 +1,4 @@
-"""Core systems: ten enterprise systems to point an agent at.
+"""Core systems: thirteen enterprise systems to point an agent at.
 
     /systems/<system>/…       the system's own REST interface, in the vendor's shape
     /systems/<system>/mcp     the same system as MCP tools

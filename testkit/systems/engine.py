@@ -24,7 +24,7 @@ from ..store import store
 from . import data
 from .catalogue import BOOLEANS, SYSTEMS, scope_named, scopes_of, table
 
-VERSION = "3"          # 2: SAP sales orders have a requested delivery date. 3: taking on suppliers
+VERSION = "4"          # 2: SAP sales orders have a requested delivery date. 3: taking on suppliers. 4: insurance claims
 TOKEN_SECONDS = 3600
 KEEP_ACTIVITY = 5000
 QUERY_SECONDS = 10
@@ -512,13 +512,14 @@ def create(system, obj, fields):
             as_what = {"FLVN": "Supplier", "FLCU": "Customer"}.get(str(row.get("BusinessPartnerRole") or "")[:4])
             row.update({"Supplier": "", "Customer": ""}, **({as_what: row[key]} if as_what else {}))
         cols = [c for c, _ in columns(system, obj)]
-        if spec["shown"] and spec["shown"] in cols and not row.get(spec["shown"]) and spec["shown"] == "number":
-            row["number"] = _next(system, obj, "number")
+        if spec["shown"] in ("number", "claimNumber", "Name") and spec["shown"] in cols and not row.get(spec["shown"]):
+            row[spec["shown"]] = _next(system, obj, spec["shown"])
         started = {"opened_at": today + " 09:00:00", "created_at": today, "SalesOrderDate": today, "PurchaseOrderDate": today, "DocumentDate": today, "trandate": today, "invoiceDate": today,
-                   "CreatedDate": today + "T09:00:00.000+0000", "TransactionCurrency": data.CURRENCY, "DocumentCurrency": data.CURRENCY, "currency": data.CURRENCY, "currencyCode": data.CURRENCY,
+                   "CreatedDate": today + "T09:00:00.000+0000", "createdDate": today, "reportedDate": today, "CreatedOn": today, "Currency": data.CURRENCY, "TransactionCurrency": data.CURRENCY, "DocumentCurrency": data.CURRENCY, "currency": data.CURRENCY, "currencyCode": data.CURRENCY,
                    "active": "true", "OverallSDProcessStatus": "A", "PurchasingProcessingStatus": "03", "PaymentStatus": "open", "IsClosed": 0, "IsWon": 0}
         first = {"incident": ("state", "1"), "change_request": ("state", "-5"), "sc_req_item": ("state", "1"), "requisitions": ("status", "draft"), "invoices": ("status", "pending_approval"), "suppliers": ("status", "active"),
-                 "timeOffEntries": ("status", "Submitted"), "vendorbill": ("status", "Pending Approval"), "invoice": ("status", "Open"), "salesInvoices": ("status", "Draft"), "Case": ("Status", "New")}.get(obj)
+                 "timeOffEntries": ("status", "Submitted"), "vendorbill": ("status", "Pending Approval"), "invoice": ("status", "Open"), "salesInvoices": ("status", "Draft"), "Case": ("Status", "New"),
+                 "claims": ("state", "draft"), "reserves": ("status", "submitted"), "Customer_Letter__c": ("Status__c", "Draft")}.get(obj)
         for c in cols:
             if c not in row and c in started:
                 row[c] = started[c]

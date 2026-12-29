@@ -753,6 +753,18 @@ Salesforce, SAP, ServiceNow, Workday, Coupa, NetSuite, Business Central, Databri
 | Snowflake | `/systems/snowflake` | SQL API | OAuth, token |
 | Google BigQuery | `/systems/bigquery` | REST API v2 | OAuth |
 
+### Taking on a supplier
+
+Six companies want to become a supplier, and what an agent needs to check them is spread over three systems, as it is in a company. One has nothing against it. Each of the others has something to find: an expired certificate, an owner on a sanctions list, a bank account of somebody else, a director who works here, a company in liquidation.
+
+| System | What it holds |
+|---|---|
+| Salesforce, in custom objects | `Supplier_Registration__c` what each filled in and what is missing, `Supplier_Certificate__c`, `Company_Report__c` from the company register, `Bank_Check__c`, `Credit_Report__c` |
+| SAP S/4HANA | `A_PurchaseOrderItem` and `A_MaterialDocumentItem` what was ordered and what arrived, `YY1_PurchasingBudget` a custom service with the budget of each department, and `A_BusinessPartner`, where a supplier can now be created |
+| ServiceNow, in tables of its own | `u_sanctions_entry`, `u_outside_interest` what staff declared, `u_audit_file` a file for each decision |
+
+SAP makes a business partner a supplier through its role, so creating one takes `BusinessPartnerCategory`, `OrganizationBPName1` and `"to_BusinessPartnerRole": [{"BusinessPartnerRole": "FLVN01"}]`. Of what SAP allows inside a business partner, its first role and the country of its first address are simulated; anything else is refused by name. The custom objects, tables and the budget service are made up for this company: another one has others. The names on the sanctions lists are made up too.
+
 ### Core systems in a test
 
 A scenario gives its agent a core system in `setup`, and checks what the agent did there:

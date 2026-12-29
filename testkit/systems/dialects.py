@@ -227,7 +227,21 @@ def soql_answer(a, text, prefix="/services/data/v66.0/sobjects"):
 
 # -- SAP: OData v2 -----------------------------------------------------------------------------------
 
-SAP_DATES = {"SalesOrderDate", "RequestedDeliveryDate", "PurchaseOrderDate", "DocumentDate", "NetDueDate"}
+SAP_DATES = {"SalesOrderDate", "RequestedDeliveryDate", "PurchaseOrderDate", "DocumentDate", "NetDueDate", "ScheduleLineDeliveryDate", "PostingDate"}
+NESTED = {"to_BusinessPartnerRole": ("BusinessPartnerRole",), "to_BusinessPartnerAddress": ("Country",)}
+
+
+def _flat(body):
+    """A business partner comes with its role and address inside it. Here they are fields of the one record."""
+    out = dict(body)
+    for name, kept in NESTED.items():
+        inner = out.pop(name, None)
+        inner = inner.get("results") if isinstance(inner, dict) and "results" in inner else inner
+        inner = inner[:1] if isinstance(inner, list) else [inner]
+        for k in kept:
+            if inner and isinstance(inner[0], dict) and inner[0].get(k) not in (None, ""):
+                out[k] = inner[0][k]
+    return out
 
 
 def _sap(a, service, obj, row):
@@ -271,7 +285,8 @@ def sap(a):
             raise Refused("forbidden", "CSRF token validation failed", code="/IWFND/MED/CSRF", permission=False)
         if a.method == "POST" and not key:
             a.status = 201
-            return {"d": _sap(a, service, obj, engine.create("sap", obj, a.body()))}
+            body = a.body()
+            return {"d": _sap(a, service, obj, engine.create("sap", obj, _flat(body) if obj == "A_BusinessPartner" and isinstance(body, dict) else body))}
         if a.method in ("PATCH", "PUT") and key:
             body = a.body()
             if not engine.update("sap", obj, key, body.get("d", body)):

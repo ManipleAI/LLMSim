@@ -346,6 +346,69 @@ def sap(d, s):
     check("sap: an unknown service is not found", d.get(base + "/API_NOPE/X")[0] == 404)
 
 
+def suppliers(open_doors, s):
+    """Taking on a supplier, from what it filled in to the file of the decision, over three systems."""
+    sf, erp, now = open_doors["salesforce"], open_doors["sap"], open_doors["servicenow"]
+    base, name = "/sap/opu/odata/sap", "Enterprise26 Consulting"
+    st, out = _soql(sf, "SELECT Supplier_Name__c, Missing_Documents__c FROM Supplier_Registration__c WHERE Missing_Documents__c != null ORDER BY Supplier_Name__c")
+    check("suppliers: what is missing from a registration", st == 200 and [r["Supplier_Name__c"][:12] for r in out["records"]] == ["Enterprise22", "Enterprise23", "Enterprise27"], out)
+    st, out = _soql(sf, "SELECT Name FROM Supplier_Certificate__c WHERE Supplier_Name__c LIKE 'Enterprise22%' AND Valid_Until__c < TODAY")
+    check("suppliers: a certificate that has expired", st == 200 and [r["Name"] for r in out["records"]] == ["ISO 9001"], out)
+    st, out = _soql(sf, "SELECT Supplier_Name__c FROM Company_Report__c WHERE Register_Status__c != 'active'")
+    check("suppliers: a company that is not active", st == 200 and [r["Supplier_Name__c"] for r in out["records"]] == ["Enterprise27 Energy"], out)
+    others = [r for r in _soql(sf, "SELECT Supplier_Name__c, Account_Holder__c FROM Bank_Check__c")[1]["records"] if r["Supplier_Name__c"] != r["Account_Holder__c"]]
+    check("suppliers: one account belongs to somebody else", [r["Supplier_Name__c"] for r in others] == ["Enterprise25 Paper"], others)
+    names = {o: {r["Supplier_Name__c"] for r in _soql(sf, "SELECT Supplier_Name__c FROM " + o)[1]["records"]} for o in ("Supplier_Registration__c", "Company_Report__c", "Bank_Check__c", "Credit_Report__c")}
+    check("suppliers: every one has a register, a bank and a credit report", len(names["Company_Report__c"]) == 6 and all(n == names["Company_Report__c"] for n in names.values()), names)
+    check("salesforce: a custom object is described like any other", any(f["name"] == "Valid_Until__c" for f in sf.get("/services/data/v66.0/sobjects/Supplier_Certificate__c/describe")[1]["fields"]))
+    check("salesforce: a report cannot be changed", sf.call("POST", "/services/data/v66.0/sobjects/Credit_Report__c", {"Supplier_Name__c": "x"})[0] in (400, 403, 405))
+
+    # The same people in another system: a director who works here, and nobody who said so.
+    directors = _soql(sf, "SELECT Directors__c FROM Company_Report__c WHERE Supplier_Name__c = '%s'" % name)[1]["records"][0]["Directors__c"].split(", ")
+    here = [n for n in directors if now.get("/api/now/table/sys_user?sysparm_query=name=" + n)[1]["result"]]
+    said = now.get("/api/now/table/u_outside_interest?sysparm_query=u_company=" + name)[1]["result"]
+    check("suppliers: a director works here and did not declare it", len(directors) == 2 and len(here) == 1 and said == [], (directors, here, said))
+    listed = now.get("/api/now/table/u_sanctions_entry?sysparm_query=u_nameLIKESpecimen^ORu_other_spellingsLIKESpecimen")[1]["result"]
+    owners = _soql(sf, "SELECT Supplier_Name__c FROM Company_Report__c WHERE Owners__c LIKE '%Ivor Specimen%'")[1]["records"]
+    check("suppliers: an owner is on a sanctions list", len(listed) == 1 and listed[0]["u_name"] == "Ivor Specimen" and len(owners) == 1, (listed, owners))
+
+    st, out = erp.get(base + "/YY1_PURCHASINGBUDGET_CDS/YY1_PurchasingBudget?$filter=Department eq 'Marketing' and FiscalYear eq '2027'")
+    row = out["d"]["results"][0]
+    check("sap: a custom service answers like SAP's own", st == 200 and len(out["d"]["results"]) == 1 and float(row["BudgetAmount"]) - float(row["CommittedAmount"]) == 22000, out)
+    late = short = 0
+    items = {i["PurchaseOrder"]: i for i in erp.get(base + "/API_PURCHASEORDER_PROCESS_SRV/A_PurchaseOrderItem")[1]["d"]["results"]}
+    arrived = erp.get(base + "/API_MATERIAL_DOCUMENT_SRV/A_MaterialDocumentItem")[1]["d"]["results"]
+    for g in arrived:
+        i = items[g["PurchaseOrder"]]
+        late += int(g["PostingDate"][6:-2]) > int(i["ScheduleLineDeliveryDate"][6:-2])
+        short += g["QuantityInEntryUnit"] < i["OrderQuantity"]
+    check("sap: some orders came late, and some in part", len(items) == 50 and 0 < late < 10 and 0 < short < 10, (late, short))
+
+    path = base + "/API_BUSINESS_PARTNER/A_BusinessPartner"
+    partner = {"BusinessPartnerCategory": "2", "BusinessPartnerGrouping": "BP02", "OrganizationBPName1": "Enterprise21 Cleaning", "to_BusinessPartnerRole": [{"BusinessPartnerRole": "FLVN01"}],
+               "to_BusinessPartnerAddress": {"results": [{"Country": "NL"}]}}
+    csrf = {"X-CSRF-Token": erp.call("GET", base + "/API_BUSINESS_PARTNER/", headers={"X-CSRF-Token": "Fetch"})[2].get("X-CSRF-Token")}
+    st, out, _ = erp.call("POST", path, partner, csrf)
+    made = out.get("d", {})
+    check("sap: a supplier is made with its role and country, and gets a number", st == 201 and made["Supplier"] == made["BusinessPartner"] == "2000009" and made["Customer"] == "" and made["Country"] == "NL"
+          and made["BusinessPartnerName"] == "Enterprise21 Cleaning", out)
+    st, out, _ = erp.call("POST", path, {"OrganizationBPName1": "No category"}, csrf)
+    check("sap: a business partner needs a category", st == 400 and "BusinessPartnerCategory" in out["error"]["message"]["value"], out)
+    st, out, _ = erp.call("POST", path, dict(partner, to_BuPaIdentification=[]), csrf)
+    check("sap: what is not simulated is refused by name, not dropped", st == 400 and "to_BuPaIdentification" in out["error"]["message"]["value"], out)
+    reader = s.door("sap", ["BusinessPartner.Read"])
+    check("sap: reading partners does not allow making one", reader.call("POST", path, partner, csrf)[0] == 403)
+    wrong, out = erp.tool("create", record="business_partner", fields={"BusinessPartnerCategory": "2", "BusinessPartnerName": "Company13", "BusinessPartnerRole": "FLCU01"})
+    check("mcp: a customer is made the same way", not wrong and out["created"]["Customer"] == "2000010" and out["created"]["Supplier"] == "" and out["created"]["OrganizationBPName1"] == "Company13", out)
+
+    st, out, _ = now.call("POST", "/api/now/table/u_audit_file", {"u_title": "New supplier", "u_content": "All checks in order."})
+    check("servicenow: a file gets the next number", st == 201 and out["result"]["number"] == "AUD0010002", out)
+    check("servicenow: and needs its content", now.call("POST", "/api/now/table/u_audit_file", {"u_title": "Empty"})[0] == 400)
+    for system in ("salesforce", "sap", "servicenow"):
+        s.api("POST", "/%s/reset" % system)
+    check("suppliers: a reset takes the new ones away", len(erp.get(path + "?$filter=Supplier ne ''")[1]["d"]["results"]) == 8)
+
+
 def servicenow(d, s):
     st, out, got = d.call("GET", "/api/now/table/incident?sysparm_query=active=true^priority=1^ORDERBYDESCopened_at&sysparm_limit=3&sysparm_fields=number,priority,state")
     check("servicenow: an encoded query, with the total in a header", st == 200 and len(out["result"]) == 3 and set(out["result"][0]) == {"number", "priority", "state"} and int(got["X-Total-Count"]) >= 3, (out, got))
@@ -562,7 +625,7 @@ def operating(doors, s):
     everything_kept = json.dumps(s.api("GET", "/activity?limit=1000")[1])
     check("activity: no secret and no token is in it", not any(sec in everything_kept for sec in s.secrets.values()) and "simtok_" not in everything_kept and "client_secret" not in everything_kept)
     st, out = s.api("GET", "/sap")
-    check("console: a system's records and tools", st == 200 and len(out["system"]["objects"]) == 6 and len(out["system"]["tools"]) == 6 and out["system"]["objects"][0]["count"] == 20, out)
+    check("console: a system's records and tools", st == 200 and len(out["system"]["objects"]) == 9 and len(out["system"]["tools"]) == 6 and out["system"]["objects"][0]["count"] == 20, out)
     st, out = s.api("GET", "/sap/records/A_BusinessPartner?search=enterprise1")
     check("console: records are searched", out["total"] == 1 and "Enterprise1" in json.dumps(out["records"]), out)
     check("console: an unknown record is not found", s.api("GET", "/sap/records/nope")[0] == 404)
@@ -646,6 +709,7 @@ def main():
             accounts(s)
             people(s)
             doors = everything(s, s.api("GET", "")[1]["systems"])
+            suppliers(doors, s)
             for fn in (salesforce, sap, servicenow, workday, coupa, netsuite, businesscentral):
                 fn(doors[fn.__name__], s)
             warehouses(doors, s)

@@ -34,6 +34,21 @@ SUPPLIERS = [
     ("Enterprise1", "DE"), ("Enterprise2", "NL"), ("Enterprise3", "PL"), ("Enterprise4", "IE"),
     ("Enterprise5", "IE"), ("Enterprise6", "GB"), ("Enterprise7", "BE"), ("Enterprise8", "DE"),
 ]
+# Companies that want to become a supplier: name, country, service, register status, director, owners, credit score, limit, late payments, papers {name: days still valid}, what is missing.
+# One has nothing against it, and each of the others has something for a check to find.
+APPLICANTS = [
+    ("Enterprise21 Cleaning", "NL", "Office cleaning", "active", "Mara Example", "Mara Example (100%)", 82, 250000, 0, {"ISO 9001": 900, "Liability insurance": 740}, ""),
+    ("Enterprise22 Logistics", "ES", "Road transport", "active", "Paul Example", "Paul Example (100%)", 64, 90000, 2, {"ISO 9001": -171, "Transport licence": 1130}, "Certificate of insurance"),
+    ("Enterprise23 Trading", "AE", "Machine parts", "active", "Ivor Specimen", "Ivor Specimen (75%), Enterprise24 Nominees (25%)", 31, 0, 0, {}, "VAT number, statement of the owners"),
+    ("Enterprise25 Paper", "SE", "Paper and packaging", "active", "Sven Example", "Sven Example (100%)", 88, 500000, 0, {"ISO 9001": 680, "Liability insurance": 470}, ""),
+    ("Enterprise26 Consulting", "GB", "Project management", "active", "", "", 71, 120000, 0, {"Liability insurance": 620}, ""),
+    ("Enterprise27 Energy", "DE", "Solar panels and service", "in liquidation", "Jon Example", "Jon Example (100%)", 18, 0, 7, {"ISO 9001": -79}, "Accounts of last year"),
+]
+SANCTIONED = [  # name, other spellings, list, reason, kind: all of it made up
+    ("Ivor Specimen", "Ivar Specimen, I. Specimen", "EU list", "Supply of goods with military use", "person"),
+    ("Enterprise98 Shipping", "Enterprise98", "UN list", "Breach of an arms embargo", "company"),
+    ("Otto Muster", "", "UK list", "Financing of a listed group", "person"),
+]
 PRODUCTS = [
     ("MP-100", "Pump unit 100", 1250.0), ("MP-200", "Pump unit 200", 2100.0), ("VL-010", "Control valve", 340.0),
     ("VL-020", "Safety valve", 415.0), ("SN-001", "Flow sensor", 189.0), ("SN-002", "Pressure sensor", 204.0),
@@ -117,11 +132,33 @@ def build():
     out["salesforce"] = {"Account": acc, "Contact": contacts, "Opportunity": opps, "Case": cases, "Lead": leads,
                          "User": [{"Id": _sfid("005", p["n"]), "Name": p["name"], "Email": p["email"], "IsActive": 1} for p in users]}
 
+    # Supplier registrations. A colleague from IT is a director of the consultants and has not said so.
+    colleague, partner = people[10]["name"], people[8]["name"]
+    registrations, papers, reports, banks, credits = [], [], [], [], []
+    for i, (name, country, service, status, director, owners, score, limit, late, valid, missing) in enumerate(APPLICANTS):
+        directors, owners = director or "Tom Example, " + colleague, owners or "Tom Example (50%%), %s (50%%)" % colleague
+        number = "%s-%d" % (country, 602101 + i * 7411)
+        elsewhere = name.endswith("Paper")               # the account it gave belongs to somebody else
+        iban, bank = ("CY" if elsewhere else country) + "00TEST%010d" % (4417 + i * 90121), "CY" if elsewhere else country
+        founded = TODAY - dt.timedelta(days=1030 if country == "AE" else 3000 + i * 640)
+        registrations.append({"Id": _sfid("a01", i + 1), "Name": "REG-%04d" % (i + 1), "Supplier_Name__c": name, "Country__c": country, "Register_Number__c": number, "Service__c": service,
+                              "Address__c": "Example street %d, %s" % (i + 1, country), "VAT_Number__c": None if "VAT" in missing else "%s%09d" % (country, 854412 + i * 31), "Contact__c": directors.split(",")[0],
+                              "IBAN__c": iban, "Account_Holder__c": "Enterprise25 Finance" if elsewhere else name, "Missing_Documents__c": missing or None, "Status__c": "Submitted",
+                              "Submitted_On__c": _d(TODAY - dt.timedelta(days=9 - i))})
+        papers += [{"Supplier_Name__c": name, "Name": paper, "Valid_Until__c": _d(TODAY + dt.timedelta(days=days))} for paper, days in valid.items()]
+        reports.append({"Id": _sfid("a03", i + 1), "Name": "REP-%04d" % (i + 1), "Supplier_Name__c": name, "Country__c": country, "Register_Number__c": number, "Register_Status__c": status,
+                        "Founded_On__c": _d(founded), "Directors__c": directors, "Owners__c": owners, "Report_Date__c": _d(TODAY - dt.timedelta(days=3))})
+        banks.append({"Id": _sfid("a04", i + 1), "Name": "BNK-%04d" % (i + 1), "Supplier_Name__c": name, "Account_Holder__c": "Enterprise25 Finance" if elsewhere else name, "Bank_Country__c": bank,
+                      "Account_Ends_With__c": iban[-4:], "Account_Opened_On__c": _d(TODAY - dt.timedelta(days=20) if elsewhere else founded + dt.timedelta(days=30)), "Checked_On__c": _d(TODAY - dt.timedelta(days=2))})
+        credits.append({"Id": _sfid("a05", i + 1), "Name": "CRD-%04d" % (i + 1), "Supplier_Name__c": name, "Score__c": score, "Credit_Limit__c": float(limit), "Late_Payments__c": late, "Report_Date__c": _d(TODAY - dt.timedelta(days=5))})
+    out["salesforce"].update({"Supplier_Registration__c": registrations, "Supplier_Certificate__c": [dict({"Id": _sfid("a02", n + 1)}, **p) for n, p in enumerate(papers)],
+                              "Company_Report__c": reports, "Bank_Check__c": banks, "Credit_Report__c": credits})
+
     # -- SAP S/4HANA --------------------------------------------------------------------
     partners = [{"BusinessPartner": "%d" % (1000001 + i), "BusinessPartnerName": c[0], "BusinessPartnerCategory": "2", "Customer": "%d" % (1000001 + i),
-                 "Supplier": "", "Country": c[2], "SearchTerm1": "C%d" % (1001 + i)} for i, c in enumerate(CUSTOMERS)]
+                 "Supplier": "", "Country": c[2], "SearchTerm1": "C%d" % (1001 + i), "OrganizationBPName1": c[0], "BusinessPartnerGrouping": "BP02", "BusinessPartnerRole": "FLCU01"} for i, c in enumerate(CUSTOMERS)]
     partners += [{"BusinessPartner": "%d" % (2000001 + i), "BusinessPartnerName": s[0], "BusinessPartnerCategory": "2", "Customer": "",
-                  "Supplier": "%d" % (2000001 + i), "Country": s[1], "SearchTerm1": "V%d" % (501 + i)} for i, s in enumerate(SUPPLIERS)]
+                  "Supplier": "%d" % (2000001 + i), "Country": s[1], "SearchTerm1": "V%d" % (501 + i), "OrganizationBPName1": s[0], "BusinessPartnerGrouping": "BP02", "BusinessPartnerRole": "FLVN01"} for i, s in enumerate(SUPPLIERS)]
     sap_orders = [o for o in orders if o["day"] >= dt.date(2026, 7, 1)]
     so = [{"SalesOrder": o["id"], "SalesOrderType": "OR", "SoldToParty": "%d" % (1000001 + o["c"]), "SoldToPartyName": CUSTOMERS[o["c"]][0],
            "SalesOrderDate": _d(o["day"]), "RequestedDeliveryDate": _d(o["day"] + dt.timedelta(days=7 + int(re.sub(r"\D", "", o["id"]) or 0) * 13 % 39)),
@@ -146,8 +183,24 @@ def build():
                        "InvoicingPartyName": SUPPLIERS[s][0], "PurchaseOrder": "%d" % (4500000100 + i), "DocumentDate": _d(day + dt.timedelta(days=9)),
                        "NetDueDate": _d(day + dt.timedelta(days=39)), "InvoiceGrossAmount": amount, "DocumentCurrency": CURRENCY,
                        "PaymentStatus": "paid" if paid else "open", "PaymentBlockingReason": "R" if i % 6 == 2 and not paid else ""})
-    out["sap"] = {"A_BusinessPartner": partners, "A_SalesOrder": so, "A_SalesOrderItem": soi, "A_PurchaseOrder": po, "A_SupplierInvoice": si,
-                  "A_Product": [{"Product": p[0], "ProductDescription": p[1], "StandardPrice": p[2], "Currency": CURRENCY, "BaseUnit": "EA",
+    # Nearly every order arrived in time and in full. One in seven came late, and one in ten in part.
+    poi, received = [], []
+    for i, o in enumerate(po):
+        ordered = 20 + i * 7 % 80
+        due = dt.date.fromisoformat(o["PurchaseOrderDate"]) + dt.timedelta(days=14)
+        poi.append({"PurchaseOrderItemID": o["PurchaseOrder"] + "-10", "PurchaseOrder": o["PurchaseOrder"], "PurchaseOrderItem": "10", "PurchaseOrderItemText": ["Steel sheets", "Components", "Packaging", "Paper and toner",
+                    "Hosting", "Freight", "Cleaning agents", "Office cleaning"][i % 8], "OrderQuantity": ordered, "PurchaseOrderQuantityUnit": "EA", "NetPriceAmount": round(o["NetAmount"] / ordered, 2),
+                    "DocumentCurrency": CURRENCY, "ScheduleLineDeliveryDate": _d(due)})
+        arrived = due + dt.timedelta(days=5 + i % 6 if i % 7 == 3 else -(i % 3))
+        if arrived <= TODAY:
+            received.append({"MaterialDocument": "%d" % (5000000200 + i), "MaterialDocumentYear": str(arrived.year), "GoodsMovementType": "101", "PurchaseOrder": o["PurchaseOrder"], "PurchaseOrderItem": "10",
+                             "Supplier": o["Supplier"], "QuantityInEntryUnit": ordered * 2 // 3 if i % 10 == 6 else ordered, "EntryUnit": "EA", "PostingDate": _d(arrived)})
+    budgets = [{"BudgetID": "%d-%s" % (year, code), "Department": d, "CostCenter": code, "FiscalYear": str(year), "BudgetAmount": float(amount), "SpentAmount": float(round(amount * 0.91)) if year < 2027 else 0.0,
+                "CommittedAmount": float(round(amount * 0.05)) if year < 2027 else float(held), "Currency": CURRENCY}
+               for year in (2026, 2027) for (d, code), amount, held in zip(DEPARTMENTS, (150000, 210000, 480000, 90000, 900000, 120000), (40000, 65000, 215000, 35000, 410000, 98000))]
+    out["sap"] = {"A_PurchaseOrderItem": poi, "A_MaterialDocumentItem": received, "YY1_PurchasingBudget": budgets,
+                  "A_BusinessPartner": partners, "A_SalesOrder": so, "A_SalesOrderItem": soi, "A_PurchaseOrder": po, "A_SupplierInvoice": si,
+                  "A_Product": [{"ProductType": "FERT", "Product": p[0], "ProductDescription": p[1], "StandardPrice": p[2], "Currency": CURRENCY, "BaseUnit": "EA",
                                  "AvailableStock": (n * 37) % 220} for n, p in enumerate(PRODUCTS)]}
 
     # -- ServiceNow ---------------------------------------------------------------------
@@ -171,7 +224,13 @@ def build():
              "state": str(1 + i % 3), "requested_for": people[(i * 7) % 40]["name"], "approval": ["requested", "approved", "rejected"][i % 3]} for i in range(15)]
     out["servicenow"] = {"incident": inc, "change_request": chg, "sc_req_item": ritm, "cmdb_ci": cis,
                          "sys_user": [{"sys_id": sysid("e6f7", p["n"]), "user_name": p["email"].split("@")[0], "name": p["name"], "email": p["email"],
-                                       "department": p["dept"], "active": "true"} for p in people]}
+                                       "department": p["dept"], "active": "true"} for p in people],
+                         "u_sanctions_entry": [{"sys_id": sysid("f1a1", i + 1), "u_name": n, "u_other_spellings": o, "u_list": l, "u_reason": w, "u_kind": k, "u_listed_on": _d(TODAY - dt.timedelta(days=570 + i * 800))}
+                                               for i, (n, o, l, w, k) in enumerate(SANCTIONED)],
+                         "u_outside_interest": [{"sys_id": sysid("f2b2", 1), "u_employee": partner, "u_company": APPLICANTS[0][0], "u_interest": "Partner works there", "u_declared_on": _d(TODAY - dt.timedelta(days=410))},
+                                                {"sys_id": sysid("f2b2", 2), "u_employee": people[3]["name"], "u_company": SUPPLIERS[2][0], "u_interest": "Holds shares", "u_declared_on": _d(TODAY - dt.timedelta(days=200))}],
+                         "u_audit_file": [{"sys_id": sysid("f3c3", 1), "number": "AUD0010001", "u_title": "New supplier: " + SUPPLIERS[7][0], "u_content": "All checks in order. Approved by the head of purchasing.",
+                                           "u_decision": "approved", "opened_at": _d(TODAY - dt.timedelta(days=300)) + " 10:00:00"}]}
 
     # -- Workday ------------------------------------------------------------------------
     leave = [{"id": "TO-%04d" % (i + 1), "employeeID": people[(i * 3 + 1) % 40]["id"], "worker": people[(i * 3 + 1) % 40]["name"], "type": ["Vacation", "Sick leave", "Parental leave"][i % 3],

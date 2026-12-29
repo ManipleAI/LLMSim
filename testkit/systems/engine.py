@@ -24,7 +24,7 @@ from ..store import store
 from . import data
 from .catalogue import BOOLEANS, SYSTEMS, scope_named, scopes_of, table
 
-VERSION = "2"          # 2: SAP sales orders have a requested delivery date
+VERSION = "3"          # 2: SAP sales orders have a requested delivery date. 3: taking on suppliers
 TOKEN_SECONDS = 3600
 KEEP_ACTIVITY = 5000
 QUERY_SECONDS = 10
@@ -481,8 +481,18 @@ def _next(system, obj, field):
     return "%s%0*d" % (m.group(1), len(m.group(2)), int(m.group(2)) + 1) if m else uuid.uuid4().hex
 
 
+def _partner(fields):
+    """A company goes by both names in SAP, whichever of them it was created with."""
+    if not isinstance(fields, dict):
+        return fields
+    name = fields.get("BusinessPartnerName") or fields.get("OrganizationBPName1")
+    return dict(fields, BusinessPartnerName=name, OrganizationBPName1=name) if name else fields
+
+
 def create(system, obj, fields):
     spec = SYSTEMS[system]["objects"][obj]
+    if obj == "A_BusinessPartner":
+        fields = _partner(fields)
     with _LOCK:
         row = _checked(system, obj, fields, True)
         key, today = spec["key"], data.TODAY.isoformat()
@@ -498,6 +508,9 @@ def create(system, obj, fields):
                 row[key] = _next(system, obj, key)
         elif find(system, obj, row[key], key):
             raise Refused("bad", "A record with %s %s already exists." % (key, row[key]), field=key, duplicate=True)
+        if obj == "A_BusinessPartner":       # its role says what it is, and gives it that number as well
+            as_what = {"FLVN": "Supplier", "FLCU": "Customer"}.get(str(row.get("BusinessPartnerRole") or "")[:4])
+            row.update({"Supplier": "", "Customer": ""}, **({as_what: row[key]} if as_what else {}))
         cols = [c for c, _ in columns(system, obj)]
         if spec["shown"] and spec["shown"] in cols and not row.get(spec["shown"]) and spec["shown"] == "number":
             row["number"] = _next(system, obj, "number")

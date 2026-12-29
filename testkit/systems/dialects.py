@@ -10,7 +10,7 @@ import json
 import re
 import urllib.parse
 
-from . import data, engine, query
+from . import data, engine, insurance, query
 from .catalogue import BOOLEANS, SYSTEMS, table
 from .engine import Refused, need
 
@@ -77,6 +77,9 @@ def error(system, exc):
                         "o:errorDetails": [{"detail": message, "o:errorCode": code}]}, headers
     if system == "businesscentral":
         return status, {"error": {"code": {401: "Authentication_InvalidCredentials", 403: "Internal_ServerError_PermissionDenied", 404: "BadRequest_ResourceNotFound", 400: "BadRequest_InvalidRequest"}.get(status, "Internal_ServerError"), "message": message}}, headers
+    if system in GUIDEWIRE:
+        kind = {401: "NotAuthenticated", 403: "Forbidden", 404: "NotFound", 405: "MethodNotAllowed", 429: "TooManyRequests"}.get(status, "BadInput" if status == 400 else "ServiceUnavailable")
+        return status, {"status": status, "errorCode": "gw.api.rest.exceptions.%sException" % kind, "userMessage": message}, headers
     if system == "databricks":
         return status, {"error_code": {401: "UNAUTHENTICATED", 403: "PERMISSION_DENIED", 404: "RESOURCE_DOES_NOT_EXIST", 400: "INVALID_PARAMETER_VALUE", 429: "REQUEST_LIMIT_EXCEEDED"}.get(status, "TEMPORARILY_UNAVAILABLE"), "message": message}, headers
     if system == "snowflake":
@@ -383,9 +386,9 @@ def _label(name, field, value):
 def workday(a):
     m = re.fullmatch(r"/ccx/service/customreport2/company0/\w+/(\w+)", a.path)
     if m:
-        if m.group(1) != "Payroll_Results":
+        if m.group(1) not in ("Payroll_Results", "Claims_Handlers"):
             raise Refused("missing", "The report %s was not found." % m.group(1))
-        obj = a.use("Payroll_Results")
+        obj = a.use(m.group(1))
         return {"Report_Entry": _matching(a, obj, skip=("format",))[0]}
     m = re.fullmatch(r"/ccx/api/(staffing|absenceManagement|recruiting)/v\d+/company0/(\w+)(?:/([\w-]+))?", a.path)
     home = {"staffing": ["workers"], "absenceManagement": ["timeOffEntries"], "recruiting": ["jobRequisitions"]}
@@ -564,6 +567,113 @@ def _tagged(row):
     return dict({"@odata.etag": 'W/"%s"' % engine._hash(engine.dumps(row))[:20]}, **row)
 
 
+# -- Guidewire: ClaimCenter, PolicyCenter and BillingCenter ------------------------------------------------------------
+# One way of asking for all three. Records come in an envelope, a filter is field:operator:value, money
+# is an amount with its currency and a word from a list is a code with its name.
+
+GUIDEWIRE = {"claimcenter": "claim", "policycenter": "policy", "billingcenter": "billing"}
+INSIDE = {"claimcenter": {"reserves": ("claims", "claimId"), "notes": ("claims", "claimId")}, "policycenter": {"coverages": ("policies", "policyId")}, "billingcenter": {"invoices": ("accounts", "accountId")}}
+MONEY = {"amount", "limitAmount", "deductibleAmount", "outstandingAmount", "totalPaid"}
+CODES = {"state", "status", "product", "lossType", "costType"}
+_GW_OPS = {"eq": "=", "ne": "!=", "lt": "<", "gt": ">", "le": "<=", "ge": ">=", "in": "in", "ni": "not in", "sw": "like", "cn": "like"}
+
+
+def _enveloped(a, obj, row, here):
+    out = {}
+    for k, v in row.items():
+        if v is None:                          # a field without a value is left out
+            continue
+        out[k] = {"amount": "%.2f" % v, "currency": data.CURRENCY.lower()} if k in MONEY else {"code": v, "name": insurance.NAMES.get(v, v)} if k in CODES else v
+    return {"attributes": out, "checksum": engine._hash(engine.dumps(row))[:32], "links": {"self": {"href": "%s/%s" % (here, row["id"]), "methods": ["get"]}}}
+
+
+def _gw_filter(system, obj, asked):
+    cols, where, params = dict(engine.columns(system, obj)), [], []
+    for text in asked:
+        parts = text.replace("::", "\0").split(":", 2)
+        if len(parts) != 3 or parts[1] not in _GW_OPS:
+            raise Refused("bad", "The filter '%s' is not field:operator:value, with one of %s." % (text, ", ".join(_GW_OPS)))
+        field, op, v = parts[0], parts[1], parts[2].replace("\0", ":")
+        if field not in cols:
+            raise Refused("bad", "The field %s cannot be filtered. There is: %s." % (field, ", ".join(cols)), field=field)
+        if v == "null" and op in ("eq", "ne"):
+            where.append('"%s" is %snull' % (field, "" if op == "eq" else "not "))
+            continue
+        try:
+            values = [{"true": 1, "false": 0}.get(x, x) if field in BOOLEANS else float(x) if cols[field] != "TEXT" else x for x in (v.split(",") if op in ("in", "ni") else [v])]
+        except ValueError:
+            raise Refused("bad", "%s is a number." % field, field=field)
+        if op in ("in", "ni"):
+            where.append('"%s" %s (%s)' % (field, _GW_OPS[op], ",".join("?" * len(values))))
+        else:
+            where.append('"%s" %s ?' % (field, _GW_OPS[op]))
+        params += ["%%%s%%" % values[0] if op == "cn" else "%s%%" % values[0] if op == "sw" else values[0]] if op not in ("in", "ni") else values
+    return where, params
+
+
+def guidewire(a):
+    base, inside = "/rest/%s/v1" % GUIDEWIRE[a.system], INSIDE[a.system]
+    m = re.fullmatch(re.escape(base) + r"/(\w+)(?:/([\w:.-]+)(?:/(\w+))?)?", a.path)
+    if not m or m.group(1) in inside or m.group(1) not in SYSTEMS[a.system]["objects"]:
+        raise Refused("missing", "No resource was found at path %s" % a.path)
+    root, record, tail = m.groups()
+    parent = None
+    if tail:
+        # What belongs to a record is asked for below it, and seen only by who may see the record.
+        if not (tail in inside and inside[tail][0] == root) and not (root == "claims" and tail == "submit"):
+            raise Refused("missing", "No resource was found at path %s" % a.path)
+        a.use(root)
+        parent = engine.find(a.system, root, record, "id")
+        if not parent:
+            raise Refused("missing", "No resource was found at path %s" % a.path)
+    if tail == "submit":
+        a.use("claims", "Write")
+        if a.method != "POST":
+            raise Refused("method", "The method %s is not allowed here." % a.method)
+        if parent["state"] != "draft":
+            raise Refused("bad", "The claim %s has been submitted already." % parent["claimNumber"])
+        return {"data": _enveloped(a, "claims", engine.update(a.system, "claims", record, {"state": "open"}), "/claim/v1/claims")}
+    obj = tail or root
+    here = "/%s/v1/%s" % (GUIDEWIRE[a.system], "%s/%s/%s" % (root, record, tail) if tail else root)
+    if a.method == "GET" and record and not tail:
+        a.use(obj)
+        row = engine.find(a.system, obj, record, "id")
+        if not row:
+            raise Refused("missing", "No resource was found at path %s" % a.path)
+        return {"data": _enveloped(a, obj, row, here)}
+    if a.method == "GET":
+        a.use(obj)
+        asked = [f for f in a.params.get("filter", []) if f]
+        where, params = _gw_filter(a.system, obj, [f for f in asked if f != "*none"])
+        if obj == "claims" and "*none" not in asked and not any(f.startswith("state:") for f in asked):
+            where.append("\"state\" != 'closed'")
+        if parent:
+            where.append('"%s" = ?' % inside[tail][1])
+            params.append(parent["id"])
+        order = ", ".join("%s %s" % (f.strip().lstrip("-"), "desc" if f.strip().startswith("-") else "asc") for f in (a.get("sort") or "").split(",") if f.strip() and f.strip() != "*none")
+        rows, total = engine.select(a.system, obj, " and ".join(where), params, query.ordering(a.system, obj, order) if order else "", max(1, a.number("pageSize", 25, 100)), a.number("pageOffset", 0, 10 ** 6))
+        out = {"count": len(rows), "data": [_enveloped(a, obj, r, here) for r in rows], "links": {"self": {"href": here, "methods": ["get"]}}}
+        return dict(out, total=min(total, 1000)) if a.get("includeTotal") == "true" else out
+    a.use(obj, "Write")
+    body = a.body()
+    given = (body.get("data") or {}).get("attributes") if isinstance(body, dict) and isinstance(body.get("data"), dict) else None
+    if not isinstance(given, dict):
+        raise Refused("bad", "The body needs its fields in data.attributes.")
+    given = {k: v.get("amount") if k in MONEY and isinstance(v, dict) else v.get("code") if k in CODES and isinstance(v, dict) else v for k, v in given.items()}
+    if obj == "claims" and "state" in given:
+        raise Refused("bad", "The field state cannot be set. A draft claim is opened by submitting it.", field="state")
+    if a.method == "POST" and (tail or not record):
+        a.status = 201
+        row = engine.create(a.system, obj, dict(given, **({inside[tail][1]: parent["id"]} if parent else {})))
+    elif a.method == "PATCH" and record and not tail:
+        row = engine.update(a.system, obj, record, given)
+        if not row:
+            raise Refused("missing", "No resource was found at path %s" % a.path)
+    else:
+        raise Refused("method", "The method %s is not allowed here." % a.method)
+    return {"data": _enveloped(a, obj, row, here)}
+
+
 # -- the warehouses ---------------------------------------------------------------------------------------------------
 
 def _kind(values):
@@ -737,5 +847,6 @@ def _bigrows(cols, rows, kind):
 
 
 DIALECTS = {"salesforce": salesforce, "sap": sap, "servicenow": servicenow, "workday": workday, "coupa": coupa, "netsuite": netsuite,
-            "businesscentral": businesscentral, "databricks": databricks, "snowflake": snowflake, "bigquery": bigquery}
+            "businesscentral": businesscentral, "databricks": databricks, "snowflake": snowflake, "bigquery": bigquery,
+            "claimcenter": guidewire, "policycenter": guidewire, "billingcenter": guidewire}
 assert set(DIALECTS) == set(SYSTEMS) and data.CURRENCY

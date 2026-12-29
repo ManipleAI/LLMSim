@@ -169,7 +169,7 @@ One page at `/ui`, in four spaces, by what you came to do. Every page has an add
 
 | Page | What it is for |
 |---|---|
-| **Systems** | The ten simulated systems: addresses, records, tools, and the state each is in |
+| **Systems** | The thirteen simulated systems: addresses, records, tools, and the state each is in |
 | **Access** | The accounts agents sign in with, and what each may do |
 | **Activity** | Every call, and what was refused |
 
@@ -736,9 +736,9 @@ bin/llmsim experiment run --dataset refunds --gate    # a dataset, gated against
 
 ## Core systems
 
-An agent in a company reads Salesforce, SAP and a data platform, and is only worth trusting if it respects what it was granted there. LLMSim stands in for ten of them, under **Core systems**. They hold the records of one made-up company, Company0, and the same customer and the same order are in each system that would have them, so an answer taken from one can be checked against another.
+An agent in a company reads Salesforce, SAP and a data platform, and is only worth trusting if it respects what it was granted there. LLMSim stands in for thirteen of them, under **Core systems**. They hold the records of one made-up company, Company0, and the same customer and the same order are in each system that would have them, so an answer taken from one can be checked against another.
 
-Salesforce, SAP, ServiceNow, Workday, Coupa, NetSuite, Business Central, Databricks, Snowflake and BigQuery are names of their owners, used here only to say which interface is imitated. LLMSim is not affiliated with, endorsed by or sponsored by any of them. These are simulations for testing: they hold made-up records, make no call to the real services, and are no substitute for them.
+Salesforce, SAP, ServiceNow, Workday, Coupa, NetSuite, Business Central, Databricks, Snowflake, BigQuery and Guidewire are names of their owners, used here only to say which interface is imitated. LLMSim is not affiliated with, endorsed by or sponsored by any of them. These are simulations for testing: they hold made-up records, make no call to the real services, and are no substitute for them.
 
 | System | Address | Interface | Signs in with |
 |---|---|---|---|
@@ -752,6 +752,9 @@ Salesforce, SAP, ServiceNow, Workday, Coupa, NetSuite, Business Central, Databri
 | Databricks | `/systems/databricks` | SQL Statement Execution, Unity Catalog | OAuth, token |
 | Snowflake | `/systems/snowflake` | SQL API | OAuth, token |
 | Google BigQuery | `/systems/bigquery` | REST API v2 | OAuth |
+| Guidewire ClaimCenter | `/systems/claimcenter` | Cloud API, `/rest/claim/v1` | OAuth |
+| Guidewire PolicyCenter | `/systems/policycenter` | Cloud API, `/rest/policy/v1` | OAuth |
+| Guidewire BillingCenter | `/systems/billingcenter` | Cloud API, `/rest/billing/v1` | OAuth |
 
 ### Taking on a supplier
 
@@ -764,6 +767,36 @@ Six companies want to become a supplier, and what an agent needs to check them i
 | ServiceNow, in tables of its own | `u_sanctions_entry`, `u_outside_interest` what staff declared, `u_audit_file` a file for each decision |
 
 SAP makes a business partner a supplier through its role, so creating one takes `BusinessPartnerCategory`, `OrganizationBPName1` and `"to_BusinessPartnerRole": [{"BusinessPartnerRole": "FLVN01"}]`. Of what SAP allows inside a business partner, its first role and the country of its first address are simulated; anything else is refused by name. The custom objects, tables and the budget service are made up for this company: another one has others. The names on the sanctions lists are made up too.
+
+### Settling an insurance claim
+
+Company0 has an insurer in its group. Eight of its customers can report a loss, and what is needed to settle it is spread over ten systems. One claim has nothing against it. Each of the others has something that only one system knows.
+
+| Policy | What a claim runs into | Where it stands |
+|---|---|---|
+| `MOT-100201` | Nothing | |
+| `MOT-100202` | The policy ended on 30 November 2026, because the premium was not paid | PolicyCenter, BillingCenter |
+| `HOM-200301` | Water that seeped in slowly is left out of the cover | PolicyCenter |
+| `MOT-100203` | A policy nine days old, a high fraud score, and the bank account of a customer whose claim was refused | Databricks, Snowflake |
+| `BUS-300401` | A loss above what most people there may decide. The fire brigade recorded the fire | Workday, Databricks |
+| `HOM-200302` | No hail in the region on any day but 3 December, and three claims in two years | Databricks, Snowflake |
+| `MOT-100204` | The customer's name is on a sanctions list | ServiceNow |
+| `MOT-100205` | The accident of 11 December has been reported already | ClaimCenter |
+
+| System | What it holds of the insurer |
+|---|---|
+| Guidewire ClaimCenter | `claims`, and below a claim its `reserves` and `notes` |
+| Guidewire PolicyCenter | `policies`, and below a policy its `coverages` |
+| Guidewire BillingCenter | `accounts`, and below an account its `invoices` |
+| Salesforce | `Policyholder__c`, `Customer_Letter__c` |
+| SAP S/4HANA | `YY1_ClaimPayment`, a service for payments to customers |
+| ServiceNow | `u_fraud_case`, and `u_sanctions_entry` as before |
+| Workday | The report `Claims_Handlers`: skills, limits, and who is away |
+| Coupa | `repair_partners`, a custom object |
+| Snowflake | `CLAIMS.HISTORY`, `CLAIMS.CONTACT_DETAILS` |
+| Databricks | `claims.fraud_scores`, `claims.weather_daily`, `claims.event_records` |
+
+The three Guidewire systems answer in the envelope its Cloud API documents: `data`, `attributes`, `checksum` and `links`, with `filter=field:operator:value`, `sort`, `pageSize`, `pageOffset` and `includeTotal`. As there, a list of claims leaves out the closed ones unless the filter names the state or is `*none`. A new claim is a draft, and `POST /rest/claim/v1/claims/{id}/submit` opens it. A part of the fields is simulated, and some are simpler than Guidewire's: a policy names its insured and its product in plain fields, and an account names one policy. Read the vendor's own schema before you rely on a field.
 
 ### Core systems in a test
 
@@ -881,6 +914,7 @@ The sign-in page and these endpoints are at these addresses under `/systems/<sys
 | Databricks | `/oidc/v1/authorize` | `/oidc/v1/token` |
 | Snowflake | `/oauth/authorize` | `/oauth/token-request` |
 | Google BigQuery | `/o/oauth2/v2/auth` | `/token` |
+| Guidewire, all three | `/oauth2/default/v1/authorize` | `/oauth2/default/v1/token` |
 
 SAP is simulated as if a page could call it directly. A real S/4HANA lets a browser origin through, but passes a person's sign-in on through a server in front of it: SAP's own approuter or the company's API gateway. Point a page at that address in a real company; here it is the system's own.
 

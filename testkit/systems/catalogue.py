@@ -1,7 +1,8 @@
-"""The thirteen systems: what each one is called, where it answers and what it holds.
+"""The sixteen systems: what each one is called, where it answers and what it holds.
 
 `token` is where an application's server signs in with its client id and secret, and where a page
 trades a person's sign-in code for a token; `authorize` is the system's own sign-in page for a person.
+Both are None where the vendor takes an API key with every call instead.
 
 An object is a kind of record. `scope` is what an account is granted, as Object.Read or
 Object.Write, and `tool` is the word an agent's tools use for it. `write` says whether the
@@ -32,14 +33,24 @@ SYSTEMS = {
             "Credit_Report__c": _o("credit_report", "Id", "CreditReport", "Reports of a credit agency: score from 0 to 100, limit and late payments"),
             # And how its insurer talks to customers.
             "Policyholder__c": _o("policyholder", "Id", "Policyholder", "Customers of the insurer, how they want to be reached, and the end of their account number"),
-            "Customer_Letter__c": _o("customer_letter", "Id", "CustomerLetter", "Letters to customers of the insurer. A new one is a draft", True, ["Policy_Number__c", "Subject__c", "Body__c"], shown="Name")}},
+            "Customer_Letter__c": _o("customer_letter", "Id", "CustomerLetter", "Letters to customers of the insurer. A new one is a draft", True, ["Policy_Number__c", "Subject__c", "Body__c"], shown="Name"),
+            # And what customers ask of its bank, and get from it.
+            "Bank_Customer__c": _o("bank_customer", "Id", "BankCustomer", "Customers of the bank: contact, language, what they do and how they are rated", shown="Name"),
+            "Register_Extract__c": _o("register_extract", "Id", "RegisterExtract", "Extracts from the company register that the bank keeps: status, directors and owners", shown="Name"),
+            "Account_Application__c": _o("account_application", "Id", "AccountApplication", "Companies that want a business account: what they filled in, and what is missing", True, ["Company_Name__c"], shown="Name"),
+            "Loan_Application__c": _o("loan_application", "Id", "LoanApplication", "Customers that want a business loan: amount, purpose and security", True, ["Customer_Number__c", "Amount__c"], shown="Name"),
+            "Payment_Claim__c": _o("payment_claim", "Id", "PaymentClaim", "Payments that a customer says were fraud", True, ["Customer_Number__c", "Payment_ID__c"], shown="Name"),
+            "Hardship_Request__c": _o("hardship_request", "Id", "HardshipRequest", "Customers who cannot pay an instalment, and what they told the bank", True, ["Customer_Number__c", "Loan_ID__c"], shown="Name"),
+            "Bank_Letter__c": _o("bank_letter", "Id", "BankLetter", "Letters of the bank. A new one is a draft", True, ["Reference__c", "Recipient__c", "Subject__c", "Body__c"], shown="Name"),
+            "Loan_Contract__c": _o("loan_contract", "Id", "LoanContract", "Loan contracts. A new one is a draft", True, ["Reference__c", "Company_Name__c", "Amount__c", "Text__c"], shown="Name"),
+            "Credit_Paper__c": _o("credit_paper", "Id", "CreditPaper", "Papers on which the bank decides about a loan", True, ["Reference__c", "Text__c"], shown="Name")}},
     "sap": {
         "name": "SAP S/4HANA", "kind": "ERP", "api": "OData v2 services", "base": "/sap/opu/odata/sap", "token": "/oauth/token", "authorize": "/oauth/authorize", "signin": ["oauth", "basic", "apikey"],
         "try": "/sap/opu/odata/sap/API_PURCHASEORDER_PROCESS_SRV/A_PurchaseOrder?$top=5&$format=json",
         "services": {"API_BUSINESS_PARTNER": ["A_BusinessPartner"], "API_SALES_ORDER_SRV": ["A_SalesOrder", "A_SalesOrderItem"],
                      "API_PURCHASEORDER_PROCESS_SRV": ["A_PurchaseOrder", "A_PurchaseOrderItem"], "API_MATERIAL_DOCUMENT_SRV": ["A_MaterialDocumentItem"],
                      "API_SUPPLIERINVOICE_PROCESS_SRV": ["A_SupplierInvoice"], "API_PRODUCT_SRV": ["A_Product"],
-                     "YY1_PURCHASINGBUDGET_CDS": ["YY1_PurchasingBudget"], "YY1_CLAIMPAYMENT_CDS": ["YY1_ClaimPayment"]},
+                     "YY1_PURCHASINGBUDGET_CDS": ["YY1_PurchasingBudget"], "YY1_CLAIMPAYMENT_CDS": ["YY1_ClaimPayment"], "YY1_BANKPOSTING_CDS": ["YY1_BankPosting"]},
         "objects": {
             "A_BusinessPartner": _o("business_partner", "BusinessPartner", "BusinessPartner", "Customers and suppliers. Role FLVN01 is a supplier, FLCU01 a customer", True, ["BusinessPartnerCategory", "BusinessPartnerName"], ["Customer", "Supplier"]),
             "A_SalesOrder": _o("sales_order", "SalesOrder", "SalesOrder", "Sales orders since July 2026. Status A not started, B in process, C completed", True, ["SoldToParty", "TotalNetAmount"]),
@@ -51,7 +62,8 @@ SYSTEMS = {
                                     ["InvoicingParty", "InvoiceGrossAmount"], ["SupplierInvoice"]),
             "A_Product": _o("product", "Product", "Product", "Materials, prices and stock", also=["Material", "Inventory"]),
             "YY1_PurchasingBudget": _o("purchasing_budget", "BudgetID", "Budget", "Purchasing budget of each department and year: a custom service of the company's own"),
-            "YY1_ClaimPayment": _o("claim_payment", "PaymentID", "ClaimPayment", "Payments of the insurer to its customers, a custom service as well. A new one is open", True, ["ClaimNumber", "Payee", "PaymentAmount"])}},
+            "YY1_ClaimPayment": _o("claim_payment", "PaymentID", "ClaimPayment", "Payments of the insurer to its customers, a custom service as well. A new one is open", True, ["ClaimNumber", "Payee", "PaymentAmount"]),
+            "YY1_BankPosting": _o("bank_posting", "PostingID", "BankPosting", "What the bank books for its own account: refunds and money set aside for loans. A new one is parked", True, ["PostingType", "Reference", "PostingAmount"])}},
     "servicenow": {
         "name": "ServiceNow", "kind": "IT service management", "api": "Table API", "base": "/api/now", "token": "/oauth_token.do", "authorize": "/oauth_auth.do", "signin": ["oauth", "basic", "apikey"],
         "try": "/api/now/table/incident?sysparm_query=active=true^priority=1&sysparm_limit=5",
@@ -65,7 +77,10 @@ SYSTEMS = {
             "u_sanctions_entry": _o("sanctions_entry", "sys_id", "Sanctions", "Names on sanctions lists, as they were last loaded. All made up"),
             "u_outside_interest": _o("outside_interest", "sys_id", "OutsideInterest", "Interests in other companies that staff declared"),
             "u_audit_file": _o("audit_file", "sys_id", "AuditFile", "Files kept of decisions", True, ["u_title", "u_content"], shown="number"),
-            "u_fraud_case": _o("fraud_case", "sys_id", "FraudCase", "Files of the insurer's investigators", True, ["u_title", "u_reason"], shown="number")}},
+            "u_fraud_case": _o("fraud_case", "sys_id", "FraudCase", "Files of the insurer's investigators", True, ["u_title", "u_reason"], shown="number"),
+            "u_transaction_alert": _o("transaction_alert", "sys_id", "TransactionAlert", "Alerts of the bank's monitoring of payments, open and closed", True, ["u_customer", "u_what"], shown="number"),
+            "u_suspicion_report": _o("suspicion_report", "sys_id", "SuspicionReport", "Reports of a suspicion of money laundering. A new one is a draft", True, ["u_alert", "u_facts"], shown="number"),
+            "u_legal_file": _o("legal_file", "sys_id", "LegalFile", "Files of the bank's lawyers", True, ["u_title", "u_content"], shown="number")}},
     "workday": {
         "name": "Workday", "kind": "HR", "api": "REST services and report as a service", "base": "/ccx", "token": "/ccx/oauth2/company0/token", "authorize": "/ccx/oauth2/company0/authorize", "signin": ["oauth", "basic"],
         "try": "/ccx/api/staffing/v7/company0/workers?limit=5",
@@ -74,7 +89,8 @@ SYSTEMS = {
             "timeOffEntries": _o("time_off_entry", "id", "Absence", "Time off, submitted and approved", True, ["employeeID", "startDate", "days"], ["TimeOff"]),
             "Payroll_Results": _o("payroll_result", "id", "Payroll", "Payroll results per employee and month"),
             "jobRequisitions": _o("job_requisition", "id", "Recruiting", "Open and filled positions", also=["JobRequisition"]),
-            "Claims_Handlers": _o("claims_handler", "id", "ClaimsHandler", "Who settles claims at the insurer: what they know, up to which amount they decide, and until when they are away")}},
+            "Claims_Handlers": _o("claims_handler", "id", "ClaimsHandler", "Who settles claims at the insurer: what they know, up to which amount they decide, and until when they are away"),
+            "Authority_Limits": _o("authority_limit", "id", "AuthorityLimit", "Who decides about what at the bank, up to which amount, and until when they are away")}},
     "coupa": {
         "name": "Coupa", "kind": "Procurement", "api": "Core REST API", "base": "/api", "token": "/oauth2/token", "authorize": "/oauth2/authorize", "signin": ["oauth"],
         "try": "/api/requisitions?status=pending_approval&limit=5",
@@ -83,7 +99,8 @@ SYSTEMS = {
             "requisitions": _o("requisition", "id", "Requisition", "Purchase requisitions", True, ["description", "total"]),
             "purchase_orders": _o("purchase_order", "id", "PurchaseOrder", "Purchase orders"),
             "invoices": _o("invoice", "id", "Invoice", "Supplier invoices and their approval", True, ["supplier", "total"]),
-            "repair_partners": _o("repair_partner", "id", "RepairPartner", "Repair companies and experts the insurer has a contract with: a custom object")}},
+            "repair_partners": _o("repair_partner", "id", "RepairPartner", "Repair companies and experts the insurer has a contract with: a custom object"),
+            "service_partners": _o("service_partner", "id", "ServicePartner", "Valuers, lawyers and debt advisers with a contract with the bank: another custom object")}},
     "netsuite": {
         "name": "Oracle NetSuite", "kind": "ERP", "api": "REST record service and SuiteQL", "base": "/services/rest", "token": "/services/rest/auth/oauth2/v1/token", "authorize": "/services/rest/auth/oauth2/v1/authorize", "signin": ["oauth"],
         "try": "/services/rest/record/v1/invoice?limit=5", "sql": "SuiteQL",
@@ -109,6 +126,9 @@ SYSTEMS = {
             "sales.order_lines": _o("", "order_id", "Sales", "Lines of the sales orders"),
             "sales.customers": _o("", "customer_id", "Sales", "Customers, their industry and segment"),
             "sales.products": _o("", "product_id", "Sales", "Products and list prices"),
+            "bank.account_months": _o("", "customer_number", "Bank", "What moved on each business account in a month: received, cash, sent on the same day, sent to countries with a high risk"),
+            "bank.sign_ins": _o("", "payment_id", "Bank", "How a customer signed in for a payment: device, since when it is known, country and confirmation"),
+            "bank.payees": _o("", "account_number", "Bank", "What is known of accounts that customers paid: first seen, reports of fraud and a score from 0 to 100"),
             "claims.fraud_scores": _o("", "policy_number", "Claims", "What the insurer's fraud model says of each policy, from 0 to 100"),
             "claims.weather_daily": _o("", "day", "Claims", "Wind, hail and rain per region and day"),
             "claims.event_records": _o("", "reference", "Claims", "What the police, the fire brigade and the weather service recorded"),
@@ -122,6 +142,10 @@ SYSTEMS = {
             "CUSTOMER.HEALTH": _o("", "CUSTOMER_ID", "Customer", "Health score and churn risk per customer"),
             "CLAIMS.HISTORY": _o("", "CLAIM_NUMBER", "Claims", "Every claim at the insurer, what was paid and how it ended"),
             "CLAIMS.CONTACT_DETAILS": _o("", "POLICY_NUMBER", "Claims", "The end of each customer's telephone and account number, to find what customers share"),
+            "BANK.OWNERSHIP": _o("", "COMPANY", "Bank", "Who owns a company, with the share of each owner. An owner can be a company again"),
+            "BANK.COMPANY_ACCOUNTS": _o("", "CUSTOMER_NUMBER", "Bank", "Yearly accounts of companies that are customers of the bank"),
+            "BANK.EXPOSURE": _o("", "CUSTOMER_NUMBER", "Bank", "What a customer's whole group owes the bank, and up to which limit"),
+            "BANK.SECURITY_VALUES": _o("", "CUSTOMER_NUMBER", "Bank", "What the security for a loan is worth, as the valuers put it"),
             "PEOPLE.HEADCOUNT": _o("", "MONTH", "People", "Headcount per department and month")}},
     "bigquery": {
         "name": "Google BigQuery", "kind": "Data platform", "api": "REST API v2", "base": "/bigquery/v2", "token": "/token", "authorize": "/o/oauth2/v2/auth", "signin": ["oauth"],
@@ -149,6 +173,30 @@ SYSTEMS = {
         "objects": {
             "accounts": _o("account", "id", "Account", "Accounts of policyholders, and until when their premium is paid", shown="accountNumber"),
             "invoices": _o("invoice", "id", "Invoice", "Premium invoices of these accounts, paid or past due", shown="invoiceNumber")}},
+    "mambu": {
+        "name": "Mambu", "kind": "Core banking", "api": "API v2", "base": "/api", "token": None, "authorize": None, "signin": ["apikey", "basic"], "key": "apiKey",
+        "try": "/api/loans?accountState=ACTIVE_IN_ARREARS&limit=5",
+        "objects": {
+            "groups": _o("group", "id", "Group", "Companies that are customers", True, ["groupName"], ["Company"]),
+            "clients": _o("client", "id", "Client", "Persons who are customers", also=["Person"]),
+            "deposits": _o("deposit_account", "id", "DepositAccount", "Accounts and their balances. A new one is pending approval", True, ["accountHolderKey", "accountHolderType", "name", "productTypeKey"], ["Account"]),
+            "deposit_transactions": _o("deposit_transaction", "id", "DepositTransaction", "Money in and out of the accounts"),
+            "loans": _o("loan_account", "id", "LoanAccount", "Loans, what is owed and how late it is. A new one is pending approval, and nothing is paid out", True, ["accountHolderKey", "accountHolderType", "loanAmount", "productTypeKey"], ["Loan"]),
+            "depositproducts": _o("deposit_product", "id", "Product", "Kinds of accounts the bank offers"),
+            "loanproducts": _o("loan_product", "id", "Product", "Kinds of loans the bank offers")}},
+    "form3": {
+        "name": "Form3", "kind": "Payments", "api": "Payments API, JSON", "base": "/v1", "token": "/v1/oauth2/token", "authorize": None, "signin": ["oauth"],
+        "try": "/v1/transaction/payments?filter[amount]=7800.00",
+        "objects": {
+            "payments": _o("payment", "id", "Payment", "Payments to other banks"),
+            "recalls": _o("recall", "id", "Recall", "Payments that were asked back from the other bank", True, ["payment_id", "organisation_id"]),
+            "recall_submissions": _o("recall_submission", "id", "Recall", "Recalls that were sent to the other bank", True, ["recall_id", "organisation_id"], ["RecallSubmission"])}},
+    "complyadvantage": {
+        "name": "ComplyAdvantage", "kind": "Screening of names", "api": "REST API", "base": "", "token": None, "authorize": None, "signin": ["apikey"], "key": "Authorization: Token",
+        "try": "/searches?per_page=5",
+        "objects": {
+            "searches": _o("search", "id", "Search", "Names that were searched, with what was found and how it was judged", True, ["search_term"], shown="ref"),
+            "entities": _o("entity", "id", "Search", "Who is on a list or in the news. All made up", also=["Entity"], shown="name")}},
 }
 
 WAREHOUSES = ("databricks", "snowflake", "bigquery")

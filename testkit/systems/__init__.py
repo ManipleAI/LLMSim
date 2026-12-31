@@ -1,4 +1,4 @@
-"""Core systems: thirteen enterprise systems to point an agent at.
+"""Core systems: sixteen enterprise systems to point an agent at.
 
     /systems/<system>/…       the system's own REST interface, in the vendor's shape
     /systems/<system>/mcp     the same system as MCP tools
@@ -50,7 +50,7 @@ def _endpoint(handler, method, path, rest, raw):
 def _serve(handler, system, method, tail, raw):
     if tail == "/mcp":
         return _mcp(handler, system, method, raw)
-    if tail == SYSTEMS[system]["authorize"]:
+    if SYSTEMS[system]["authorize"] and tail == SYSTEMS[system]["authorize"]:
         return _authorize(handler, system, method, raw)
     origin = handler.headers.get("Origin")
     allowed = bool(origin) and engine.origin_allowed(system, origin)
@@ -83,7 +83,7 @@ def _door(handler, system, method, tail, raw):
     said = "%s %s%s" % (method, tail, "?" + urllib.parse.unquote_plus(split.query) if split.query else "")
     ask, outcome, detail = None, "ok", ""
     try:
-        if tail == SYSTEMS[system]["token"]:
+        if SYSTEMS[system]["token"] and tail == SYSTEMS[system]["token"]:
             said = "POST " + tail
             if method != "POST":
                 raise Refused("method", "POST the client credentials here.")
@@ -293,7 +293,7 @@ def _answer(system, account, m):
 def view(system, host, counts=None, full=False):
     spec, seen = SYSTEMS[system], (counts if counts is not None else engine.counts()).get(system, {})
     address = "http://%s/systems/%s" % (host, system)
-    out = {"id": system, "name": spec["name"], "kind": spec["kind"], "api": spec["api"], "address": address, "mcp": address + "/mcp", "token": address + spec["token"], "authorize": address + spec["authorize"], "signin": spec["signin"],
+    out = {"id": system, "name": spec["name"], "kind": spec["kind"], "api": spec["api"], "address": address, "mcp": address + "/mcp", "token": address + spec["token"] if spec["token"] else None, "authorize": address + spec["authorize"] if spec["authorize"] else None, "key": spec.get("key"), "signin": spec["signin"],
            "try": spec["try"], "scopes": scopes_of(system), "accounts": len(engine.accounts(system)), "apps": len(engine.apps(system)), "calls": seen.get("calls", 0), "refused": seen.get("refused", 0) or 0, "last": seen.get("last"),
            "fault": engine.fault(system), "queryLanguage": spec.get("sql") or ("SOQL" if system == "salesforce" else None)}
     if full:

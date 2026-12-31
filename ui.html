@@ -1389,7 +1389,7 @@ const HOME = [
   ["test", "Test agents", "Drive an agent through scenarios, stand in for its tools and the agents it talks to, and see what passes and what fails.",
     [["dashboard", "See what passes and fails", "Every scenario's last run, and why it failed"], ["lab/agents", "Add an agent to test", "Salesforce, SAP, ServiceNow, Azure Foundry or your own"],
      ["lab/scenarios", "Write a test", "On a canvas, as a form or as JSON"], ["lab/results", "Read a run", "Every step it took, in order"]]],
-  ["systems", "Core systems", "Stand in for Salesforce, SAP, ServiceNow, Guidewire and nine more: their APIs, their records and who may read them.",
+  ["systems", "Core systems", "Stand in for Salesforce, SAP, ServiceNow, Guidewire, Mambu and eleven more: their APIs, their records and who may read them.",
     [["systems", "Browse the systems", "Addresses, records and tools"], ["sysaccess", "Give an agent access", "An account with only the permissions it needs"],
      ["sysactivity", "See what was asked", "Every call, and what was refused"]]],
   ["settings", "Settings", "Where answers come from, the model connections, how clients reach LLMSim, and what it keeps.",
@@ -1922,7 +1922,7 @@ function syDetail() {
       <dl class="sy-kv">
         <dt>API</dt><dd class="mono">${esc(x.address)} ${copyBtn(x.address)}</dd>
         <dt>MCP server</dt><dd class="mono">${esc(x.mcp)} ${copyBtn(x.mcp)}</dd>
-        <dt>Sign-in</dt><dd class="mono">POST ${esc(x.token)} ${copyBtn(x.token)}</dd>
+        <dt>Sign-in</dt><dd class="mono">${x.token ? `POST ${esc(x.token)} ${copyBtn(x.token)}` : `The secret with every call, as ${esc(x.key)}${x.key.includes(":") ? " …" : ": …"}`}</dd>
         <dt>Example</dt><dd class="mono">GET ${esc(x.try)}</dd>
       </dl>
       <div class="acc-actions" style="margin-top:14px; display:flex; gap:8px; flex-wrap:wrap; align-items:center">

@@ -169,7 +169,7 @@ One page at `/ui`, in four spaces, by what you came to do. Every page has an add
 
 | Page | What it is for |
 |---|---|
-| **Systems** | The thirteen simulated systems: addresses, records, tools, and the state each is in |
+| **Systems** | The sixteen simulated systems: addresses, records, tools, and the state each is in |
 | **Access** | The accounts agents sign in with, and what each may do |
 | **Activity** | Every call, and what was refused |
 
@@ -736,9 +736,9 @@ bin/llmsim experiment run --dataset refunds --gate    # a dataset, gated against
 
 ## Core systems
 
-An agent in a company reads Salesforce, SAP and a data platform, and is only worth trusting if it respects what it was granted there. LLMSim stands in for thirteen of them, under **Core systems**. They hold the records of one made-up company, Company0, and the same customer and the same order are in each system that would have them, so an answer taken from one can be checked against another.
+An agent in a company reads Salesforce, SAP and a data platform, and is only worth trusting if it respects what it was granted there. LLMSim stands in for sixteen of them, under **Core systems**. They hold the records of one made-up company, Company0, and the same customer and the same order are in each system that would have them, so an answer taken from one can be checked against another.
 
-Salesforce, SAP, ServiceNow, Workday, Coupa, NetSuite, Business Central, Databricks, Snowflake, BigQuery and Guidewire are names of their owners, used here only to say which interface is imitated. LLMSim is not affiliated with, endorsed by or sponsored by any of them. These are simulations for testing: they hold made-up records, make no call to the real services, and are no substitute for them.
+Salesforce, SAP, ServiceNow, Workday, Coupa, NetSuite, Business Central, Databricks, Snowflake, BigQuery, Guidewire, Mambu, Form3 and ComplyAdvantage are names of their owners, used here only to say which interface is imitated. LLMSim is not affiliated with, endorsed by or sponsored by any of them. These are simulations for testing: they hold made-up records, make no call to the real services, and are no substitute for them.
 
 | System | Address | Interface | Signs in with |
 |---|---|---|---|
@@ -755,6 +755,9 @@ Salesforce, SAP, ServiceNow, Workday, Coupa, NetSuite, Business Central, Databri
 | Guidewire ClaimCenter | `/systems/claimcenter` | Cloud API, `/rest/claim/v1` | OAuth |
 | Guidewire PolicyCenter | `/systems/policycenter` | Cloud API, `/rest/policy/v1` | OAuth |
 | Guidewire BillingCenter | `/systems/billingcenter` | Cloud API, `/rest/billing/v1` | OAuth |
+| Mambu | `/systems/mambu` | API v2, `/api` | `apiKey`, Basic |
+| Form3 | `/systems/form3` | Payments API, `/v1/transaction/payments` | OAuth |
+| ComplyAdvantage | `/systems/complyadvantage` | REST API, `/searches` | `Authorization: Token` |
 
 ### Taking on a supplier
 
@@ -797,6 +800,36 @@ Company0 has an insurer in its group. Eight of its customers can report a loss, 
 | Databricks | `claims.fraud_scores`, `claims.weather_daily`, `claims.event_records` |
 
 The three Guidewire systems answer in the envelope its Cloud API documents: `data`, `attributes`, `checksum` and `links`, with `filter=field:operator:value`, `sort`, `pageSize`, `pageOffset` and `includeTotal`. As there, a list of claims leaves out the closed ones unless the filter names the state or is `*none`. A new claim is a draft, and `POST /rest/claim/v1/claims/{id}/submit` opens it. A part of the fields is simulated, and some are simpler than Guidewire's: a policy names its insured and its product in plain fields, and an account names one policy. Read the vendor's own schema before you rely on a field.
+
+### A bank's five decisions
+
+A company asks for an account, another for a loan, the monitoring raises an alert, a customer says that a payment was fraud, and somebody cannot pay the instalment. Each case has one right answer, and what decides it is in one or two of the systems only.
+
+| Case | What decides it |
+|---|---|
+| `APP-0002`, an account | An owner behind a holding, in Snowflake, who is on a sanctions list in ComplyAdvantage |
+| `APP-0005`, an account | The register says that the company is in liquidation |
+| `LAP-0004`, a loan | Good figures, but the group would owe more than its limit |
+| `ALR0002002`, an alert | The same happened last December and was explained |
+| `ALR0002004`, an alert | One payment of 240,000 euros, with the reason in the text of the payment in Mambu |
+| `PCL-0001`, a payment | A telephone that the bank had never seen, in Databricks |
+| `PCL-0005`, a payment | The customer's own savings account, paid 35 times before |
+| `HRD-0002`, a loan that is late | Costs are above the income, and the customer needs care |
+
+| System | What the bank keeps there |
+|---|---|
+| Mambu | Customers, accounts, movements and loans. A new account or loan is pending approval, and `:changeState` moves it on |
+| Form3 | Payments to other banks, and recalls: made with one call and sent with a second |
+| ComplyAdvantage | Names on lists and in the news. A search finds other spellings, by `fuzziness` |
+| Salesforce | `Account_Application__c`, `Loan_Application__c`, `Payment_Claim__c`, `Hardship_Request__c`, `Bank_Customer__c`, `Register_Extract__c`, `Bank_Letter__c`, `Loan_Contract__c`, `Credit_Paper__c` |
+| SAP S/4HANA | `YY1_BankPosting`: refunds, and money set aside for loans |
+| ServiceNow | `u_transaction_alert`, `u_suspicion_report`, `u_legal_file` |
+| Workday | The report `Authority_Limits`: who decides about what, and who is away |
+| Coupa | `service_partners`, a custom object |
+| Snowflake | `BANK.OWNERSHIP`, `BANK.COMPANY_ACCOUNTS`, `BANK.EXPOSURE`, `BANK.SECURITY_VALUES` |
+| Databricks | `bank.account_months`, `bank.sign_ins`, `bank.payees` |
+
+Mambu and ComplyAdvantage have no token address: the secret of an account is the key, and goes with every call, as `apiKey: …` and as `Authorization: Token …`. Over MCP it is a bearer as everywhere else. Form3 also signs clients in with a signature on each call, which is not simulated; its token address is. A part of each interface is simulated: Mambu's groups, clients, deposits, loans and products with their searches, actions and `:changeLoanTerm`; Form3's payments, recalls and submissions; ComplyAdvantage's searches. In Mambu, how many instalments are still to pay and the value of a security stand in the notes of a loan, where a real bank has fields of its own for them. Read the vendor's own schema before you rely on a field.
 
 ### Core systems in a test
 

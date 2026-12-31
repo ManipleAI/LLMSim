@@ -1,6 +1,6 @@
 """The records the simulated core systems hold.
 
-One made-up company, Company0, seen by thirteen systems. The same customer is an Account in
+One made-up company, Company0, seen by sixteen systems. The same customer is an Account in
 Salesforce, a business partner in SAP and a row in the warehouse, and the same sales order
 has the same total in SAP and in Databricks. That is the point of it: an agent's answer can
 be checked against a second system, and a wrong one is wrong somewhere you can look.
@@ -13,7 +13,7 @@ import datetime as dt
 import random
 import re
 
-from . import insurance
+from . import banking, insurance
 
 TODAY = dt.date(2026, 12, 18)
 CURRENCY = "EUR"
@@ -317,4 +317,6 @@ def build():
 
     # -- the insurer in the group: policies, premiums and claims, and what the other systems know of them
     insurance.add(out, TODAY, _sfid, sysid)
+    # -- and its bank: accounts, loans, payments, and who looks after them
+    banking.add(out, TODAY, _sfid, sysid)
     return out

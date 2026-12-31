@@ -6,9 +6,11 @@ address changed. What is not simulated answers as the vendor answers an unknown 
 
 import base64
 import datetime as dt
+import difflib
 import json
 import re
 import urllib.parse
+import uuid
 
 from . import data, engine, insurance, query
 from .catalogue import BOOLEANS, SYSTEMS, table
@@ -36,9 +38,12 @@ class Ask:
 
     def body(self):
         try:
-            return json.loads(self.raw or b"{}")
+            got = json.loads(self.raw or b"{}")
         except ValueError:
             raise Refused("bad", "The body is not valid JSON.")
+        if not isinstance(got, dict):
+            raise Refused("bad", "The body is one object.")
+        return got
 
     def may(self, obj):
         return engine.allowed(self.account, obj)
@@ -77,6 +82,13 @@ def error(system, exc):
                         "o:errorDetails": [{"detail": message, "o:errorCode": code}]}, headers
     if system == "businesscentral":
         return status, {"error": {"code": {401: "Authentication_InvalidCredentials", 403: "Internal_ServerError_PermissionDenied", 404: "BadRequest_ResourceNotFound", 400: "BadRequest_InvalidRequest"}.get(status, "Internal_ServerError"), "message": message}}, headers
+    if system == "mambu":
+        code = exc.extra.get("code") or {401: "INVALID_CREDENTIALS", 403: "INVALID_PERMISSIONS", 404: "OBJECT_NOT_FOUND", 405: "METHOD_NOT_IMPLEMENTED"}.get(status) or ("MISSING_REQUIRED_PARAMETER" if exc.extra.get("missing") else "INVALID_PARAMETERS" if status == 400 else "INTERNAL_ERROR")
+        return status, {"errors": [{"errorCode": MAMBU_CODES.get(code, status), "errorReason": code, "errorSource": message}]}, headers
+    if system == "form3":
+        return status, {"error_code": str(uuid.uuid5(uuid.NAMESPACE_OID, message)), "error_message": message}, headers
+    if system == "complyadvantage":
+        return status, {"code": status, "status": "failure", "message": message, **({"errors": {exc.extra["field"]: message}} if exc.extra.get("field") else {})}, headers
     if system in GUIDEWIRE:
         kind = {401: "NotAuthenticated", 403: "Forbidden", 404: "NotFound", 405: "MethodNotAllowed", 429: "TooManyRequests"}.get(status, "BadInput" if status == 400 else "ServiceUnavailable")
         return status, {"status": status, "errorCode": "gw.api.rest.exceptions.%sException" % kind, "userMessage": message}, headers
@@ -138,6 +150,8 @@ def sign_in(system, headers, via):
     if v.lower().startswith("bearer ") or (system == "salesforce" and v.lower().startswith("oauth ")):
         token = v.split(None, 1)[1].strip()
         a = engine.by_token(system, token) or (engine.by_secret(system, token) if via == "mcp" or "token" in ways else None)
+    elif v.lower().startswith("token ") and system == "complyadvantage":
+        a = engine.by_secret(system, v.split(None, 1)[1].strip())
     elif v and (via == "mcp" or "basic" in ways):
         user, secret = _basic(headers)
         a = engine.by_secret(system, secret, user) if secret else None
@@ -386,7 +400,7 @@ def _label(name, field, value):
 def workday(a):
     m = re.fullmatch(r"/ccx/service/customreport2/company0/\w+/(\w+)", a.path)
     if m:
-        if m.group(1) not in ("Payroll_Results", "Claims_Handlers"):
+        if m.group(1) not in ("Payroll_Results", "Claims_Handlers", "Authority_Limits"):
             raise Refused("missing", "The report %s was not found." % m.group(1))
         obj = a.use(m.group(1))
         return {"Report_Entry": _matching(a, obj, skip=("format",))[0]}
@@ -674,6 +688,376 @@ def guidewire(a):
     return {"data": _enveloped(a, obj, row, here)}
 
 
+# -- Mambu: customers, accounts and loans of the bank ---------------------------------------------------------------------
+# Its records are nested, a customer or product is named by its key, and what a loan or an account goes
+# through is an action on it. Search is a POST with conditions.
+
+MAMBU_CODES = {"INVALID_CREDENTIALS": 2, "INVALID_PARAMETERS": 4, "METHOD_NOT_IMPLEMENTED": 5, "MISSING_REQUIRED_PARAMETER": 915, "INVALID_ACCOUNT_STATE": 107, "INVALID_PERMISSIONS": 15, "OBJECT_NOT_FOUND": 301}
+MAMBU_KINDS = ("groups", "clients", "deposits", "loans", "depositproducts", "loanproducts")
+MAMBU_NAMES = {"deposits": {"accountHolderId": "accountHolderKey", "clientId": "accountHolderKey", "groupId": "accountHolderKey"}, "loans": {"accountHolderId": "accountHolderKey"}, "deposit_transactions": {"parentAccountID": "parentAccountKey"}, "clients": {"clientState": "state"}}
+MAMBU_STATES = {
+    "deposits": {"APPROVE": (("PENDING_APPROVAL",), "APPROVED"), "UNDO_APPROVE": (("APPROVED",), "PENDING_APPROVAL"), "LOCK": (("ACTIVE", "APPROVED"), "LOCKED"), "UNLOCK": (("LOCKED",), "ACTIVE"), "CLOSE": (("ACTIVE", "APPROVED"), "CLOSED"),
+                 "CLOSE_WITHDRAW": (("PENDING_APPROVAL", "APPROVED"), "WITHDRAWN"), "CLOSE_REJECT": (("PENDING_APPROVAL",), "CLOSED_REJECTED")},
+    "loans": {"REQUEST_APPROVAL": (("PARTIAL_APPLICATION",), "PENDING_APPROVAL"), "SET_INCOMPLETE": (("PENDING_APPROVAL",), "PARTIAL_APPLICATION"), "APPROVE": (("PENDING_APPROVAL",), "APPROVED"), "UNDO_APPROVE": (("APPROVED",), "PENDING_APPROVAL"),
+              "REJECT": (("PARTIAL_APPLICATION", "PENDING_APPROVAL", "APPROVED"), "CLOSED_REJECTED")}}
+
+
+def _nest(row):
+    """{"balances.totalBalance": 5} as {"balances": {"totalBalance": 5}}, without what has no value."""
+    out = {}
+    for k, v in row.items():
+        if v is None:
+            continue
+        *path, last = k.split(".")
+        at = out
+        for p in path:
+            at = at.setdefault(p, {})
+        at[last] = v
+    return out
+
+
+def _unnest(v, before=""):
+    out = {}
+    for k, x in v.items():
+        out.update(_unnest(x, before + k + ".") if isinstance(x, dict) else {before + k: x})
+    return out
+
+
+def _holder(value):
+    """A customer of the bank, a company or a person, by number or key."""
+    for obj in ("groups", "clients"):
+        row = engine.find("mambu", obj, value) or engine.find("mambu", obj, value, "encodedKey")
+        if row:
+            return obj, row
+    return None, None
+
+
+def _mambu_one(a, obj, value):
+    row = engine.find("mambu", obj, value, "id") or engine.find("mambu", obj, value, "encodedKey")
+    if not row:
+        raise Refused("missing", "%s %s" % (obj, value))
+    return row
+
+
+def _mambu_where(obj, criteria):
+    cols, where, params = dict(engine.columns("mambu", obj)), [], []
+    if not isinstance(criteria or [], list):
+        raise Refused("bad", "filterCriteria", field="filterCriteria")
+    for i, c in enumerate(criteria or []):
+        if not isinstance(c, dict) or not isinstance(c.get("field"), str):
+            raise Refused("bad", "filterCriteria[%d].field" % i, field="field")
+        field, op, v = c.get("field"), str(c.get("operator") or "").upper(), c.get("value")
+        if obj == "clients" and field == "fullName":
+            name = "\"firstName\" || ' ' || \"lastName\""
+        elif MAMBU_NAMES.get(obj, {}).get(field, field) in cols:
+            name = '"%s"' % MAMBU_NAMES.get(obj, {}).get(field, field)
+        else:
+            raise Refused("bad", "filterCriteria[%d].field" % i, field="field")
+        if field in ("accountHolderId", "clientId", "groupId"):
+            v = (_holder(v)[1] or {}).get("encodedKey", "")
+        elif field == "parentAccountID":
+            v = (engine.find("mambu", "deposits", v, "id") or {}).get("encodedKey", "")
+        kind = cols.get(MAMBU_NAMES.get(obj, {}).get(field, field), "TEXT")
+
+        def right(x):
+            try:
+                return float(x) if kind != "TEXT" else str(x)
+            except (TypeError, ValueError):
+                raise Refused("bad", "filterCriteria[%d].value" % i, field="value")
+        dated = "substr(%s, 1, 10)" % name if "Date" in str(field) else name
+        simple = {"EQUALS": "= ? collate nocase", "EQUALS_CASE_SENSITIVE": "= ?", "DIFFERENT_THAN": "<> ?", "MORE_THAN": "> ?", "LESS_THAN": "< ?", "ON": "= ?", "AFTER": "> ?", "AFTER_INCLUSIVE": ">= ?", "BEFORE": "< ?", "BEFORE_INCLUSIVE": "<= ?"}
+        if op in simple:
+            where.append("%s %s" % (dated, simple[op]))
+            params.append(right(v))
+        elif op == "BETWEEN":
+            where.append("%s between ? and ?" % dated)
+            params += [right(v), right(c.get("secondValue"))]
+        elif op == "STARTS_WITH":
+            where.append("%s like ?" % name)
+            params.append("%s%%" % v)
+        elif op == "IN":
+            values = c.get("values") or []
+            if not isinstance(values, list):
+                raise Refused("bad", "filterCriteria[%d].values" % i, field="values")
+            where.append("%s in (%s)" % (name, ",".join("?" * len(values))))
+            params += [right(x) for x in values]
+        elif op in ("EMPTY", "NOT_EMPTY"):
+            where.append("%s is %snull" % (name, "not " if op == "NOT_EMPTY" else ""))
+        else:
+            raise Refused("bad", "filterCriteria[%d].operator" % i, field="operator")
+    return where, params
+
+
+def _instalment(owed, rate, n):
+    r = rate / 1200.0
+    return round(owed * r / (1 - (1 + r) ** -n), 2) if r else round(owed / n, 2)
+
+
+def _schedule(row):
+    """What is still to pay of a loan, month by month."""
+    owed, rate, left = row["balances.principalBalance"], row["interestSettings.interestRate"], int(re.match(r"\d+", row["notes"] or "0").group())
+    pay, day, out = _instalment(owed, rate, left), data.TODAY, []
+    for n in range(left):
+        month = day.month + n
+        interest = round(owed * rate / 1200.0, 2)
+        principal = round(owed if n == left - 1 else pay - interest, 2)
+        owed -= principal
+        out.append({"number": str(row["scheduleSettings.repaymentInstallments"] - left + n + 1), "dueDate": "%d-%02d-01" % (day.year + month // 12, month % 12 + 1), "state": "PENDING", "principal": {"amount": {"due": principal}}, "interest": {"amount": {"due": interest}}})
+    return {"currency": {"code": data.CURRENCY}, "installments": out}
+
+
+def mambu(a):
+    m = re.fullmatch(r"/api/(\w+)(?::(search))?(?:/([\w.-]+)(?::(\w+))?(?:/(\w+)|/(transactions):search)?)?", a.path)
+    if a.path == "/api/deposits/transactions:search":
+        obj, search, record, action, tail = "deposit_transactions", "search", None, None, None
+    elif m and m.group(1) in MAMBU_KINDS and not m.group(6):
+        obj, search, record, action, tail = m.groups()[:5]
+    else:
+        raise Refused("missing", a.path)
+    page = max(1, a.number("limit", 50, 1000)), a.number("offset", 0, 10 ** 6)
+
+    def listed(kind, where, params, order=""):
+        rows, total = engine.select("mambu", kind, " and ".join(where), params, order, *page)
+        if (a.get("paginationDetails") or "").upper() == "ON":
+            a.out.update({"Items-Total": str(total), "Items-Limit": str(page[0]), "Items-Offset": str(page[1])})
+        return [_nest(r) for r in rows]
+    if search and not record:
+        if a.method != "POST":
+            raise Refused("method", a.path)
+        a.use(obj)
+        body = a.body()
+        where, params = _mambu_where(obj, body.get("filterCriteria"))
+        by, order = body.get("sortingCriteria") or {}, ""
+        if not isinstance(by, dict) or not isinstance(by.get("field") or "", str):
+            raise Refused("bad", "sortingCriteria", field="sortingCriteria")
+        if by.get("field"):
+            if by["field"] not in dict(engine.columns("mambu", obj)):
+                raise Refused("bad", "sortingCriteria.field", field="field")
+            order = '"%s" %s' % (by["field"], "desc" if str(by.get("order")).upper() == "DESC" else "asc")
+        return listed(obj, where, params, order)
+    if tail:
+        if (obj, tail) != ("deposits", "transactions") or a.method != "GET":
+            raise Refused("missing", a.path)
+        a.use("deposits")
+        parent = _mambu_one(a, "deposits", record)
+        a.use("deposit_transactions")
+        return listed("deposit_transactions", ['"parentAccountKey" = ?'], [parent["encodedKey"]], '"creationDate" desc')
+    if a.method == "GET" and record:
+        a.use(obj)
+        return _nest(_mambu_one(a, obj, record))
+    if a.method == "GET":
+        a.use(obj)
+        asked = [(k, a.get(k)) for k in ("accountHolderId", "accountState", "state") if a.get(k)]
+        where, params = _mambu_where(obj, [{"field": k, "operator": "EQUALS", "value": v} for k, v in asked])
+        return listed(obj, where, params)
+    a.use(obj, "Write")
+    if not SYSTEMS["mambu"]["objects"][obj]["write"]:
+        raise Refused("method", a.path)
+    body = a.body()
+    if action:
+        row = _mambu_one(a, obj, record)
+        if a.method != "POST" or action not in (("changeState", "changeLoanTerm") if obj == "loans" else ("changeState",) if obj == "deposits" else ()):
+            raise Refused("missing", a.path)
+        if action == "changeState":
+            to = MAMBU_STATES[obj].get(str(body.get("action")))
+            if not to:
+                raise Refused("bad", "action", field="action", missing=not body.get("action"))
+            if row["accountState"] not in to[0]:
+                raise Refused("bad", "%s is %s" % (row["id"], row["accountState"]), code="INVALID_ACCOUNT_STATE")
+            changed = {"accountState": to[1]}
+            if body.get("notes"):
+                changed["notes"] = body["notes"]
+            return _nest(engine.update("mambu", obj, row["id"], changed))
+        n, left = body.get("repaymentInstallments"), re.match(r"\d+", row["notes"] or "")
+        if not isinstance(n, int) or isinstance(n, bool) or not isinstance(body.get("isPreview"), bool):
+            raise Refused("bad", "repaymentInstallments and isPreview", missing=["repaymentInstallments"])
+        if not row["accountState"].startswith("ACTIVE"):
+            raise Refused("bad", "%s is %s" % (row["id"], row["accountState"]), code="INVALID_ACCOUNT_STATE")
+        if not left:                         # an agent wrote over them
+            raise Refused("bad", "The notes of %s no longer begin with how many instalments are still to pay" % row["id"], field="notes")
+        paid = row["scheduleSettings.repaymentInstallments"] - int(left.group())
+        if not paid < n <= 600:
+            raise Refused("bad", "repaymentInstallments", field="repaymentInstallments")
+        new = {"scheduleSettings.repaymentInstallments": n, "scheduleSettings.periodicPayment": _instalment(row["balances.principalBalance"], row["interestSettings.interestRate"], n - paid),
+               "notes": re.sub(r"^\d+", str(n - paid), row["notes"])}
+        return _schedule(dict(row, **new) if body["isPreview"] else engine.update("mambu", obj, row["id"], new))
+    if a.method == "POST" and not record:
+        given = _unnest(body)
+        if obj in ("deposits", "loans"):
+            holder = _holder(given.get("accountHolderKey") or "")[1]
+            if not holder or holder["encodedKey"] != given["accountHolderKey"]:
+                raise Refused("bad", "accountHolderKey", field="accountHolderKey", missing=not given.get("accountHolderKey"))
+            if not engine.find("mambu", "depositproducts" if obj == "deposits" else "loanproducts", given.get("productTypeKey") or "", "encodedKey"):
+                raise Refused("bad", "productTypeKey", field="productTypeKey", missing=not given.get("productTypeKey"))
+        if obj == "loans" and "scheduleSettings.gracePeriod" not in given:
+            raise Refused("bad", "scheduleSettings.gracePeriod", missing=["scheduleSettings.gracePeriod"])
+        if "accountState" in given:
+            raise Refused("bad", "accountState", field="accountState")
+        a.status = 201
+        return _nest(engine.create("mambu", obj, given))
+    raise Refused("method", a.path)
+
+
+# -- Form3: payments to other banks, and asking them back ------------------------------------------------------------------
+
+FORM3_FILTERS = {"amount": "attributes.amount", "currency": "attributes.currency", "reference": "attributes.reference", "end_to_end_reference": "attributes.end_to_end_reference", "payment_scheme": "attributes.payment_scheme", "payment_type": "attributes.payment_type",
+                 "debtor_party.account_number": "attributes.debtor_party.account_number", "debtor_party.account_name": "attributes.debtor_party.account_name",
+                 "beneficiary_party.account_number": "attributes.beneficiary_party.account_number", "beneficiary_party.account_name": "attributes.beneficiary_party.account_name"}
+
+
+def _form3(kind, row):
+    parent = {"recalls": "payment", "recall_submissions": "recall"}.get(kind)
+    row = {k: v for k, v in row.items() if k != "status"}
+    out = _nest({k: v for k, v in row.items() if k != "%s_id" % parent})
+    if parent:
+        out["relationships"] = {parent: {"data": [{"type": parent + "s", "id": row[parent + "_id"]}]}}
+    return dict(out, type=kind)
+
+
+def form3(a):
+    m = re.fullmatch(r"/v1/transaction/payments(?:/([\w-]+)(?:/(recalls)(?:/([\w-]+)(?:/(submissions)(?:/([\w-]+))?)?)?)?)?", a.path)
+    if not m:
+        raise Refused("missing", "no route for %s" % a.path)
+    payment, recalls, recall, submissions, submission = m.groups()
+
+    def one(kind, value, **parent):
+        a.use(kind)
+        row = engine.find("form3", kind, value, "id")
+        if not row or any(row[k] != v for k, v in parent.items()):
+            raise Refused("missing", "record %s does not exist" % value)
+        return row
+    if not payment:
+        if a.method != "GET":
+            raise Refused("method", "method not allowed")
+        a.use("payments")
+        where, params = [], []
+        for k, v in a.params.items():
+            f = re.fullmatch(r"filter\[([\w.]+)\](?:\[(from|to)\])?", k)
+            if k in ("page[number]", "page[size]"):
+                continue
+            if f and f.group(1) in ("processing_date_from", "processing_date_to"):
+                where.append('"attributes.processing_date" %s ?' % (">=" if f.group(1).endswith("from") else "<="))
+            elif f and f.group(1) == "amount" and f.group(2):
+                where.append('cast("attributes.amount" as real) %s ?' % (">=" if f.group(2) == "from" else "<="))
+                v = [float(v[0])]
+            elif f and f.group(1) in FORM3_FILTERS:
+                where.append('"%s" = ? collate nocase' % FORM3_FILTERS[f.group(1)])
+            else:
+                raise Refused("bad", "unknown parameter %s" % k)
+            params.append(v[0])
+        size = max(1, a.number("page[size]", 100, 1000))
+        rows, _ = engine.select("form3", "payments", " and ".join(where), params, '"created_on" desc', size, a.number("page[number]", 0, 10 ** 5) * size)
+        return {"data": [_form3("payments", r) for r in rows], "links": {"self": a.path}}
+    kind = "recall_submissions" if submissions else "recalls" if recalls else "payments"
+    parent = one("payments", payment)
+    if recall and submissions:
+        parent = one("recalls", recall, payment_id=payment)
+    wanted = submission if submissions else recall if recalls else payment
+    if a.method == "GET":
+        if not wanted:
+            raise Refused("method", "method not allowed")
+        row = one(kind, wanted, **({"recall_id": recall} if submissions else {"payment_id": payment} if recalls else {}))
+        out = _form3(kind, row)
+        if kind == "payments" and a.may("recalls"):
+            out["relationships"] = {"payment_recall": {"data": [{"type": "recalls", "id": r["id"]} for r in engine.select("form3", "recalls", '"payment_id" = ?', [payment])[0]]}}
+        return {"data": out, "links": {"self": a.path}}
+    if a.method != "POST" or not recalls or wanted:
+        raise Refused("method", "method not allowed")
+    a.use(kind, "Write")
+    body = a.body().get("data")
+    if not isinstance(body, dict):
+        raise Refused("bad", "validation failure list:\ndata in body is required")
+    try:
+        number = str(uuid.UUID(str(body.get("id"))))
+    except ValueError:
+        raise Refused("bad", "validation failure list:\nid in body must be of type uuid", field="id")
+    if body.get("organisation_id") != parent["organisation_id"]:
+        raise Refused("bad", "validation failure list:\norganisation_id in body is required", field="organisation_id")
+    given = {k: v for k, v in (body.get("attributes") or {}).items()}
+    row = {"id": number, "organisation_id": parent["organisation_id"], ("recall_id" if submissions else "payment_id"): parent["id"]}
+    if submissions:
+        row["attributes.status"] = "delivery_confirmed"
+        engine.update("form3", "recalls", recall, {"attributes.status": "confirmed"})
+    else:
+        if not given.get("reason_code"):
+            raise Refused("bad", "validation failure list:\nreason_code in body is required", field="reason_code")
+        row.update({"attributes.reason_code": given["reason_code"], "attributes.reason": given.get("reason"), "attributes.status": "pending"})
+    a.status = 201
+    return {"data": _form3(kind, engine.create("form3", kind, row)), "links": {"self": "%s/%s" % (a.path, number)}}
+
+
+# -- ComplyAdvantage: is a name on a list, held by a politician, or in the news? ----------------------------------------------
+
+CA_STATES = ("no_match", "false_positive", "potential_match", "true_positive", "true_positive_approve", "true_positive_reject", "unknown")
+CA_RISKS = ("low", "medium", "high", "unknown")
+
+
+def _screened(term, kind, types, fuzziness):
+    """Who the name could be, best first. The more fuzziness, the less alike a name has to be."""
+    plain = lambda s: " ".join(sorted(re.findall(r"\w+", s.lower())))
+    hits = []
+    for e in engine.select("complyadvantage", "entities", limit=1000)[0]:
+        mine = e["types"].split(", ")
+        if (kind and e["entity_type"] != kind) or (types and not any(t == w or t.startswith(w + "-") for t in mine for w in types)):
+            continue
+        names = [e["name"]] + [n for n in e["aka"].split("; ") if n]
+        best = max(1.0 if plain(n) == plain(term) else difflib.SequenceMatcher(None, plain(n), plain(term)).ratio() for n in names)
+        if best >= 1 - 0.3 * fuzziness:
+            hits.append((best, {"doc": {"id": e["id"], "name": e["name"], "entity_type": e["entity_type"], "aka": [{"name": n} for n in names[1:]], "types": mine, "sources": [e["source"]],
+                                        "fields": [{"name": "Reason", "value": e["reason"], "source": e["source"]}, {"name": "Listed on", "value": e["listed_on"], "source": e["source"]}]},
+                                "match_types": ["name_exact" if best == 1 else "name_fuzzy"], "score": round(best, 2), "is_whitelisted": False}))
+    return [h for _, h in sorted(hits, key=lambda x: -x[0])]
+
+
+def complyadvantage(a):
+    m = re.fullmatch(r"/searches(?:/([\w-]+)(?:/(details))?)?", a.path)
+    if not m:
+        raise Refused("missing", "Not found")
+    record = m.group(1)
+
+    def shown(row, full=True):
+        out = {k: v for k, v in row.items() if k not in ("types", "entity_type", "fuzziness")}
+        hits = _screened(row["search_term"], row["entity_type"], [t for t in (row["types"] or "").split(", ") if t], row["fuzziness"]) if full else None
+        out.update({"filters": {"types": (row["types"] or "").split(", "), "entity_type": row["entity_type"], "fuzziness": row["fuzziness"]}, "submitted_term": row["search_term"], "total_matches": row["total_hits"]})
+        return dict(out, hits=hits) if full else out
+    a.use("searches", "Read" if a.method == "GET" else "Write")
+    if record:
+        row = engine.find("complyadvantage", "searches", record)
+        if not row:
+            raise Refused("missing", "Search not found")
+        if a.method == "PATCH":
+            body = a.body()
+            wrong = [k for k, v in body.items() if (k, v) not in [("match_status", x) for x in CA_STATES] + [("risk_level", x) for x in CA_RISKS]]
+            if wrong or not body:
+                raise Refused("bad", "%s is not valid" % (wrong or ["The body"])[0], field=(wrong or ["body"])[0])
+            row = engine.update("complyadvantage", "searches", record, dict(body, updated_at=data.TODAY.isoformat() + " 09:00:00"))
+        elif a.method != "GET":
+            raise Refused("method", "Method not allowed")
+        return {"code": 200, "status": "success", "content": {"data": shown(row)}}
+    if a.method == "GET":
+        where = [k for k in ("search_term", "client_ref", "match_status", "risk_level") if a.get(k)]
+        size = max(1, a.number("per_page", 100, 100))
+        rows, _ = engine.select("complyadvantage", "searches", " and ".join('"%s" = ? collate nocase' % k for k in where), [a.get(k) for k in where], '"id" desc', size, (max(1, a.number("page", 1)) - 1) * size)
+        return {"code": 200, "status": "success", "content": {"data": [shown(r, False) for r in rows]}}
+    if a.method != "POST":
+        raise Refused("method", "Method not allowed")
+    body = a.body()
+    term, filters = body.get("search_term"), body.get("filters") or {}
+    if isinstance(term, dict):
+        term = " ".join(str(term[k]) for k in ("first_name", "middle_names", "last_name") if term.get(k))
+    if not term or not isinstance(term, str):
+        raise Refused("bad", "search_term is required", field="search_term")
+    if not isinstance(filters, dict):
+        raise Refused("bad", "filters is an object", field="filters")
+    types, fuzziness = filters.get("types") or [], body.get("fuzziness", 0.5)
+    if not isinstance(types, list) or not all(isinstance(t, str) for t in types) or isinstance(fuzziness, bool) or not isinstance(fuzziness, (int, float)) or not 0 <= fuzziness <= 1:
+        raise Refused("bad", "fuzziness is a number from 0 to 1, and filters.types is a list", field="fuzziness" if isinstance(types, list) else "filters")
+    hits = _screened(term, filters.get("entity_type"), types, fuzziness)
+    row = engine.create("complyadvantage", "searches", {"search_term": term, "client_ref": body.get("client_ref"), "entity_type": filters.get("entity_type"), "types": ", ".join(types), "fuzziness": float(fuzziness), "total_hits": len(hits),
+                                                        "match_status": "potential_match" if hits else "no_match", "risk_level": "unknown" if hits else "low", "ref": "%d-%s" % (1791123456 + engine.select("complyadvantage", "searches", limit=1)[1], engine._hash(term)[:8])})
+    return {"code": 200, "status": "success", "content": {"data": shown(row)}}
+
+
 # -- the warehouses ---------------------------------------------------------------------------------------------------
 
 def _kind(values):
@@ -848,5 +1232,6 @@ def _bigrows(cols, rows, kind):
 
 DIALECTS = {"salesforce": salesforce, "sap": sap, "servicenow": servicenow, "workday": workday, "coupa": coupa, "netsuite": netsuite,
             "businesscentral": businesscentral, "databricks": databricks, "snowflake": snowflake, "bigquery": bigquery,
-            "claimcenter": guidewire, "policycenter": guidewire, "billingcenter": guidewire}
+            "claimcenter": guidewire, "policycenter": guidewire, "billingcenter": guidewire,
+            "mambu": mambu, "form3": form3, "complyadvantage": complyadvantage}
 assert set(DIALECTS) == set(SYSTEMS) and data.CURRENCY

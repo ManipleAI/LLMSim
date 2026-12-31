@@ -24,7 +24,7 @@ from ..store import store
 from . import data
 from .catalogue import BOOLEANS, SYSTEMS, scope_named, scopes_of, table
 
-VERSION = "4"          # 2: SAP sales orders have a requested delivery date. 3: taking on suppliers. 4: insurance claims
+VERSION = "5"          # 2: SAP sales orders have a requested delivery date. 3: taking on suppliers. 4: insurance claims. 5: a bank
 TOKEN_SECONDS = 3600
 KEEP_ACTIVITY = 5000
 QUERY_SECONDS = 10
@@ -516,10 +516,17 @@ def create(system, obj, fields):
             row[spec["shown"]] = _next(system, obj, spec["shown"])
         started = {"opened_at": today + " 09:00:00", "created_at": today, "SalesOrderDate": today, "PurchaseOrderDate": today, "DocumentDate": today, "trandate": today, "invoiceDate": today,
                    "CreatedDate": today + "T09:00:00.000+0000", "createdDate": today, "reportedDate": today, "CreatedOn": today, "Currency": data.CURRENCY, "TransactionCurrency": data.CURRENCY, "DocumentCurrency": data.CURRENCY, "currency": data.CURRENCY, "currencyCode": data.CURRENCY,
-                   "active": "true", "OverallSDProcessStatus": "A", "PurchasingProcessingStatus": "03", "PaymentStatus": "open", "IsClosed": 0, "IsWon": 0}
+                   "active": "true", "OverallSDProcessStatus": "A", "PurchasingProcessingStatus": "03", "PaymentStatus": "open", "PostingStatus": "parked", "IsClosed": 0, "IsWon": 0}
         first = {"incident": ("state", "1"), "change_request": ("state", "-5"), "sc_req_item": ("state", "1"), "requisitions": ("status", "draft"), "invoices": ("status", "pending_approval"), "suppliers": ("status", "active"),
                  "timeOffEntries": ("status", "Submitted"), "vendorbill": ("status", "Pending Approval"), "invoice": ("status", "Open"), "salesInvoices": ("status", "Draft"), "Case": ("Status", "New"),
-                 "claims": ("state", "draft"), "reserves": ("status", "submitted"), "Customer_Letter__c": ("Status__c", "Draft")}.get(obj)
+                 "claims": ("state", "draft"), "reserves": ("status", "submitted"), "Customer_Letter__c": ("Status__c", "Draft"),
+                 "Bank_Letter__c": ("Status__c", "Draft"), "Loan_Contract__c": ("Status__c", "Draft"), "u_suspicion_report": ("u_state", "draft"), "deposits": ("accountState", "PENDING_APPROVAL"), "loans": ("accountState", "PENDING_APPROVAL")}.get(obj)
+        if system == "mambu":                # its own times and keys, and an account starts with nothing on it
+            now = today + "T09:00:00+01:00"
+            started = {"encodedKey": uuid.uuid4().hex, "creationDate": now, "lastModifiedDate": now, "currencyCode": data.CURRENCY, "accountType": "CURRENT_ACCOUNT", "daysInArrears": 0, "daysLate": 0,
+                       "balances.availableBalance": 0.0, "balances.blockedBalance": 0.0, "balances.totalBalance": 0.0, "balances.principalBalance": 0.0, "balances.principalDue": 0.0}
+        elif system in ("form3", "complyadvantage"):
+            started = {"created_on": today + "T09:00:00.000Z", "version": 0, "created_at": today + " 09:00:00", "updated_at": today + " 09:00:00"}
         for c in cols:
             if c not in row and c in started:
                 row[c] = started[c]
@@ -607,6 +614,8 @@ def new_account(system, name, scopes, kind="client", email=None, password=None):
     has an email and a password and no client id; a client has a client id and a secret."""
     if system not in SYSTEMS:
         raise Refused("missing", "There is no system called %s." % system)
+    if kind == "person" and not SYSTEMS[system]["authorize"]:
+        raise Refused("bad", "People do not sign in to %s by themselves here. Make an account for an application." % SYSTEMS[system]["name"])
     kind = kind or "client"
     if kind not in ("client", "person"):
         raise Refused("bad", "kind is client or person.")
@@ -705,6 +714,8 @@ def apps(system=None):
 def new_app(system, name, redirect_uris, origins):
     if system not in SYSTEMS:
         raise Refused("missing", "There is no system called %s." % system)
+    if not SYSTEMS[system]["authorize"]:
+        raise Refused("bad", "%s has no sign-in page for a person here." % SYSTEMS[system]["name"])
     name = str(name or "").strip()
     if not name or len(name) > 80:
         raise Refused("bad", "Give the sign-in app a name of up to 80 characters.")

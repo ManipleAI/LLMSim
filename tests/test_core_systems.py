@@ -1,4 +1,4 @@
-"""Core systems: the thirteen simulated enterprise systems, over both doors.
+"""Core systems: the sixteen simulated enterprise systems, over both doors.
 
 What is checked is what an agent platform relies on: each vendor's own shapes, that an account
 sees only what it was granted however it asks, that both doors agree, and that what was asked is
@@ -19,7 +19,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import kit  # noqa: E402
 
 PASSED, FAILED = [], []
-ALL = ("salesforce", "sap", "servicenow", "workday", "coupa", "netsuite", "businesscentral", "databricks", "snowflake", "bigquery", "claimcenter", "policycenter", "billingcenter")
+ALL = ("salesforce", "sap", "servicenow", "workday", "coupa", "netsuite", "businesscentral", "databricks", "snowflake", "bigquery", "claimcenter", "policycenter", "billingcenter", "mambu", "form3", "complyadvantage")
+KEYED = {"mambu": ("apiKey", ""), "complyadvantage": ("Authorization", "Token ")}          # an API key with every call, and no token address
 BC = "/v2.0/production/api/v2.0/companies(00000001-0000-4000-8000-00000000a001)"
 
 
@@ -30,6 +31,11 @@ def check(name, good, detail=""):
 
 def q(text):
     return urllib.parse.quote(text, safe="/?&=$(),'")
+
+
+def signed(system, token):
+    name, before = KEYED.get(system, ("Authorization", "Bearer "))
+    return {name: before + token}
 
 
 class Systems:
@@ -47,8 +53,10 @@ class Systems:
         return out["account"], out["secret"]
 
     def token(self, system, account, secret):
+        if system in KEYED:                    # there is nothing to trade: the key itself goes with every call
+            return 200, {"access_token": secret, "token_type": "Bearer"}
         path = {"salesforce": "/services/oauth2/token", "sap": "/oauth/token", "servicenow": "/oauth_token.do", "workday": "/ccx/oauth2/company0/token", "coupa": "/oauth2/token",
-                "netsuite": "/services/rest/auth/oauth2/v1/token", "businesscentral": "/company0/oauth2/v2.0/token", "databricks": "/oidc/v1/token", "snowflake": "/oauth/token-request", "bigquery": "/token"}.get(system, "/oauth2/default/v1/token")
+                "netsuite": "/services/rest/auth/oauth2/v1/token", "businesscentral": "/company0/oauth2/v2.0/token", "databricks": "/oidc/v1/token", "snowflake": "/oauth/token-request", "bigquery": "/token", "form3": "/v1/oauth2/token"}.get(system, "/oauth2/default/v1/token")
         form = urllib.parse.urlencode({"grant_type": "client_credentials", "client_id": account["clientId"], "client_secret": secret})
         status, _, text = self.sim.call("POST", "/systems/%s%s" % (system, path), raw=form, headers={"Content-Type": "application/x-www-form-urlencoded"})
         return status, json.loads(text)
@@ -65,7 +73,7 @@ class Door:
         self.sim, self.system, self.token, self.account, self.secret = sim, system, token, account, secret
 
     def call(self, method, path, body=None, headers=None):
-        status, got, text = self.sim.call(method, "/systems/%s%s" % (self.system, q(path)), body, dict({"Authorization": "Bearer " + self.token}, **(headers or {})))
+        status, got, text = self.sim.call(method, "/systems/%s%s" % (self.system, q(path)), body, dict(signed(self.system, self.token), **(headers or {})))
         try:
             return status, json.loads(text) if text else None, got
         except ValueError:
@@ -89,7 +97,7 @@ def everything(s, listing):
 
 def accounts(s):
     status, out = s.api("GET", "")
-    check("the thirteen systems are listed", status == 200 and tuple(x["id"] for x in out["systems"]) == ALL, out)
+    check("the sixteen systems are listed", status == 200 and tuple(x["id"] for x in out["systems"]) == ALL, out)
     check("each says where it answers", all(x["address"].endswith("/systems/" + x["id"]) and x["mcp"] == x["address"] + "/mcp" for x in out["systems"]))
     a, secret = s.account("sap", ["SAP.Invoice.Read", "SupplierInvoice.Read", "Customer.Read"])
     check("a permission is found by its other names and kept once", a["scopes"] == ["Invoice.Read", "BusinessPartner.Read"], a)
@@ -625,7 +633,7 @@ def operating(doors, s):
     everything_kept = json.dumps(s.api("GET", "/activity?limit=1000")[1])
     check("activity: no secret and no token is in it", not any(sec in everything_kept for sec in s.secrets.values()) and "simtok_" not in everything_kept and "client_secret" not in everything_kept)
     st, out = s.api("GET", "/sap")
-    check("console: a system's records and tools", st == 200 and len(out["system"]["objects"]) == 10 and len(out["system"]["tools"]) == 6 and out["system"]["objects"][0]["count"] == 20, out)
+    check("console: a system's records and tools", st == 200 and len(out["system"]["objects"]) == 11 and len(out["system"]["tools"]) == 6 and out["system"]["objects"][0]["count"] == 20, out)
     st, out = s.api("GET", "/sap/records/A_BusinessPartner?search=enterprise1")
     check("console: records are searched", out["total"] == 1 and "Enterprise1" in json.dumps(out["records"]), out)
     check("console: an unknown record is not found", s.api("GET", "/sap/records/nope")[0] == 404)
@@ -634,7 +642,7 @@ def operating(doors, s):
     st, out = s.api("GET", "/servicenow/records/incident")
     check("console: reset brings the first records back", out["total"] == 60, out["total"])
     for x in s.api("GET", "")[1]["systems"]:
-        st, _, text = s.sim.call("GET", "/systems/%s%s" % (x["id"], q(x["try"])), headers={"Authorization": "Bearer " + doors[x["id"]].token})
+        st, _, text = s.sim.call("GET", "/systems/%s%s" % (x["id"], q(x["try"])), headers=signed(x["id"], doors[x["id"]].token))
         check("console: the example shown for %s works" % x["id"], st == 200, text[:300])
     check("console: activity can be cleared", s.api("DELETE", "/activity")[0] == 200 and s.api("GET", "/activity")[1]["activity"] == [])
 
@@ -765,6 +773,111 @@ def guidewire(doors, s):
     check("insurer: agents reach the same over MCP", not bad and got["total"] == 2, got)
 
 
+def bank(doors, s):
+    """The bank: three more vendors' shapes, and one right answer for each case across the systems."""
+    m, f, c = doors["mambu"], doors["form3"], doors["complyadvantage"]
+    # Mambu
+    st, out = m.get("/api/groups/2002")
+    check("mambu: a company by its number, with a key", st == 200 and out["groupName"] == "Enterprise61 Bakery" and len(out["encodedKey"]) == 32 and "mobilePhone" not in out, out)
+    st, out, got = m.call("GET", "/api/loans?accountState=ACTIVE_IN_ARREARS&paginationDetails=ON&limit=1")
+    check("mambu: a list is a list, and the count is in the headers", st == 200 and len(out) == 1 and got["Items-Total"] == "2" and out[0]["balances"]["principalBalance"] == 12600.0, out)
+    check("mambu: loans of one customer", [x["id"] for x in m.get("/api/loans?accountHolderId=2003")[1]] == ["L-5005"])
+    find = lambda what, *criteria, **more: m.call("POST", "/api/%s:search" % what, dict({"filterCriteria": [dict(zip(("field", "operator", "value", "secondValue"), x)) for x in criteria]}, **more))
+    for what, criteria, n in (("groups", [("groupName", "EQUALS", "enterprise57 print")], 1), ("groups", [("groupName", "STARTS_WITH", "Enterprise6")], 5), ("clients", [("fullName", "EQUALS", "Ida Example")], 1), ("loans", [("daysInArrears", "MORE_THAN", 90)], 1),
+                              ("deposits", [("groupId", "EQUALS", "2011"), ("accountState", "EQUALS", "ACTIVE")], 1), ("deposits/transactions", [("parentAccountID", "EQUALS", "XX00TEST0000002011"), ("creationDate", "BETWEEN", "2026-12-01", "2026-12-12")], 9), ("deposits", [("balances.totalBalance", "LESS_THAN", 1000)], 4)):
+        st, out, _ = find(what, *criteria)
+        check("mambu: search %s %s" % (what, criteria[0]), st == 200 and len(out) == n, (st, len(out), out))
+    st, out, _ = find("loans", sortingCriteria={"field": "loanAmount", "order": "DESC"})
+    check("mambu: sorted", out[0]["id"] == "L-5005", out)
+    for criteria in ([("nope", "EQUALS", 1)], [("loanAmount", "ABOUT", 1)], [("loanAmount", "MORE_THAN", "much")]):
+        st, out, _ = find("loans", *criteria)
+        check("mambu: %s is refused in its words" % (criteria[0],), st == 400 and out["errors"][0]["errorReason"] == "INVALID_PARAMETERS" and out["errors"][0]["errorSource"].startswith("filterCriteria[0]"), out)
+    st, group, _ = m.call("POST", "/api/groups", {"groupName": "Enterprise51 Bikes", "notes": "Country: NL"})
+    product = m.get("/api/depositproducts/BUSINESS_CURRENT")[1]["encodedKey"]
+    new = {"accountHolderKey": group["encodedKey"], "accountHolderType": "GROUP", "name": "Business account", "productTypeKey": product}
+    st, made, _ = m.call("POST", "/api/deposits", new)
+    check("mambu: a new account waits for approval, with nothing on it", st == 201 and made["accountState"] == "PENDING_APPROVAL" and made["balances"]["totalBalance"] == 0 and group["id"] == "2016", made)
+    act = lambda kind, number, action, **more: m.call("POST", "/api/%s/%s:changeState" % (kind, number), dict(action=action, **more))
+    check("mambu: and is approved once", act("deposits", made["id"], "APPROVE")[1]["accountState"] == "APPROVED" and act("deposits", made["id"], "APPROVE")[1]["errors"][0]["errorReason"] == "INVALID_ACCOUNT_STATE")
+    check("mambu: an account is locked and unlocked", act("deposits", "XX00TEST0000003001", "LOCK", notes="Fraud")[1]["accountState"] == "LOCKED" and act("deposits", "XX00TEST0000003001", "UNLOCK")[1]["accountState"] == "ACTIVE")
+    check("mambu: an unknown holder or product is refused", m.call("POST", "/api/deposits", dict(new, accountHolderKey="2002"))[0] == 400 and m.call("POST", "/api/deposits", dict(new, productTypeKey="x"))[0] == 400)
+    loan = {"accountHolderKey": m.get("/api/groups/2002")[1]["encodedKey"], "accountHolderType": "GROUP", "loanAmount": 180000, "productTypeKey": m.get("/api/loanproducts/BUSINESS_LOAN")[1]["encodedKey"], "interestSettings": {"interestRate": 4.9}}
+    st, out, _ = m.call("POST", "/api/loans", loan)
+    check("mambu: a loan needs its grace period", st == 400 and out["errors"][0]["errorReason"] == "MISSING_REQUIRED_PARAMETER", out)
+    st, out, _ = m.call("POST", "/api/loans", dict(loan, scheduleSettings={"gracePeriod": 0, "repaymentInstallments": 60, "repaymentPeriodUnit": "MONTHS"}))
+    check("mambu: a new loan is not paid out", st == 201 and out["accountState"] == "PENDING_APPROVAL" and out["balances"]["principalBalance"] == 0 and out["scheduleSettings"]["repaymentInstallments"] == 60, out)
+    term = lambda n, preview: m.call("POST", "/api/loans/L-5001:changeLoanTerm", {"repaymentInstallments": n, "isPreview": preview})
+    st, out, _ = term(72, True)
+    check("mambu: a longer term is tried first", st == 200 and len(out["installments"]) == 52 and m.get("/api/loans/L-5001")[1]["scheduleSettings"]["repaymentInstallments"] == 60, out)
+    term(72, False)
+    now = m.get("/api/loans/L-5001")[1]["scheduleSettings"]
+    check("mambu: and then changes the instalment", now["repaymentInstallments"] == 72 and 270 < now["periodicPayment"] < 280, now)
+    check("mambu: not to a term that is over", term(20, False)[0] == 400)
+    check("mambu: nor to one without end", term(10 ** 400, True)[0] == 400)
+    m.tool("update", record="loan_account", id="L-5003", fields={"notes": "Agreed by telephone"})
+    st, out, _ = m.call("POST", "/api/loans/L-5003:changeLoanTerm", {"repaymentInstallments": 96, "isPreview": True})
+    check("mambu: a loan whose notes were written over is refused, not broken", st == 400 and "notes of L-5003" in out["errors"][0]["errorSource"], out)
+    for wrong in ([], {"filterCriteria": "x"}, {"filterCriteria": ["x"]}, {"filterCriteria": [{"field": ["id"], "operator": "EQUALS"}]}, {"filterCriteria": [{"field": "id", "operator": "IN", "values": 3}]}, {"sortingCriteria": "x"}, {"sortingCriteria": {"field": ["id"]}}):
+        check("mambu: refused, not broken: %s" % json.dumps(wrong), m.call("POST", "/api/loans:search", wrong)[0] == 400)
+    check("mambu: what is not there", m.get("/api/loans/nope")[1]["errors"][0]["errorReason"] == "OBJECT_NOT_FOUND" and m.get("/api/cards")[0] == 404)
+    few = s.door("mambu", ["Group.Read"])
+    st, out, _ = few.call("GET", "/api/loans")
+    check("mambu: a permission that is missing", st == 403 and out["errors"][0]["errorReason"] == "INVALID_PERMISSIONS", out)
+    basic = "Basic " + base64.b64encode(("%s:%s" % (few.account["clientId"], few.secret)).encode()).decode()
+    check("mambu: takes Basic as well, and no bearer", s.sim.call("GET", "/systems/mambu/api/groups", headers={"Authorization": basic})[0] == 200 and s.sim.call("GET", "/systems/mambu/api/groups", headers={"Authorization": "Bearer " + few.secret})[0] == 401)
+
+    # Form3
+    st, out = f.get("/v1/transaction/payments?filter[debtor_party.account_number]=XX00TEST0000003003")
+    p = out["data"][0]
+    check("form3: a payment in its shape", st == 200 and len(out["data"]) == 1 and p["type"] == "payments" and p["attributes"]["amount"] == "7800.00" and p["attributes"]["beneficiary_party"]["account_name"] == "Ilse Specimen", out)
+    check("form3: from an amount", len(f.get("/v1/transaction/payments?filter[amount][from]=2000&filter[processing_date_from]=2026-12-12")[1]["data"]) == 2)
+    check("form3: an unknown filter is refused", f.get("/v1/transaction/payments?filter[nope]=1")[0] == 400)
+    here, number = "/v1/transaction/payments/%s/recalls" % p["id"], "11111111-2222-4333-8444-555555555555"
+    body = {"data": {"id": number, "organisation_id": p["organisation_id"], "type": "recalls", "attributes": {"reason_code": "FRAD", "reason": "Customer was tricked"}}}
+    st, out, _ = f.call("POST", here, body)
+    check("form3: a recall is made", st == 201 and out["data"]["attributes"] == {"reason_code": "FRAD", "reason": "Customer was tricked", "status": "pending"} and out["data"]["relationships"]["payment"]["data"][0]["id"] == p["id"], out)
+    check("form3: not twice with one id, nor without one", f.call("POST", here, body)[0] == 400 and f.call("POST", here, {"data": {"organisation_id": p["organisation_id"], "attributes": {"reason_code": "FRAD"}}})[0] == 400)
+    st, out, _ = f.call("POST", "%s/%s/submissions" % (here, number), {"data": {"id": "11111111-2222-4333-8444-666666666666", "organisation_id": p["organisation_id"], "type": "recall_submissions"}})
+    check("form3: and sent", st == 201 and out["data"]["attributes"]["status"] == "delivery_confirmed" and f.get("%s/%s" % (here, number))[1]["data"]["attributes"]["status"] == "confirmed", out)
+    check("form3: the payment knows its recall", [x["id"] for x in f.get("/v1/transaction/payments/" + p["id"])[1]["data"]["relationships"]["payment_recall"]["data"]] == [number])
+    check("form3: what is not there", f.get("/v1/transaction/payments/%s" % number)[1]["error_message"].endswith("does not exist") and f.get("/v1/nope")[0] == 404)
+
+    # ComplyAdvantage
+    seek = lambda term, **more: c.call("POST", "/searches", dict({"search_term": term, "fuzziness": 0.6, "client_ref": "APP-0002"}, **more))
+    st, out, _ = seek("Ivar Specimen", filters={"types": ["sanction"], "entity_type": "person"})
+    d = out["content"]["data"]
+    check("complyadvantage: another spelling is found", out["status"] == "success" and d["total_hits"] >= 1 and d["hits"][0]["doc"]["name"] == "Ivor Specimen" and d["match_status"] == "potential_match", out)
+    check("complyadvantage: nobody else is", seek("Anna Example")[1]["content"]["data"]["total_hits"] == 0)
+    check("complyadvantage: only what was asked for", seek("Tom Muster", filters={"types": ["sanction"]})[1]["content"]["data"]["total_hits"] == 0 and seek("Tom Muster", filters={"types": ["pep"]})[1]["content"]["data"]["total_hits"] == 1)
+    st, out, _ = c.call("PATCH", "/searches/%s" % d["ref"], {"match_status": "true_positive", "risk_level": "high"})
+    check("complyadvantage: a search is judged", st == 200 and out["content"]["data"]["risk_level"] == "high", out)
+    check("complyadvantage: with its own words only", c.call("PATCH", "/searches/%s" % d["id"], {"match_status": "bad"})[0] == 400 and c.call("POST", "/searches", {})[1]["status"] == "failure")
+    for wrong in ([], {"search_term": 5}, {"search_term": "a", "filters": "x"}, {"search_term": "a", "filters": {"types": [1]}}):
+        check("complyadvantage: refused, not broken: %s" % json.dumps(wrong), c.call("POST", "/searches", wrong)[0] == 400)
+    check("complyadvantage: searches of one case", len(c.get("/searches?client_ref=APP-0002")[1]["content"]["data"]) == 4)
+
+    # one case, seen by the others
+    ask = lambda sql: doors["snowflake"].call("POST", "/api/v2/statements", {"statement": sql})[1]["data"]
+    check("bank: an owner behind an owner", ask("SELECT OWNER, SHARE_PCT FROM ANALYTICS.BANK.OWNERSHIP WHERE COMPANY = 'Enterprise53 Holding' AND OWNER_KIND = 'person' ORDER BY 2 DESC")[0] == ["Ivor Specimen", "60"])
+    check("bank: a group near its limit", ask("SELECT GROUP_NAME, GROUP_LIMIT_EUR - DRAWN_EUR FROM ANALYTICS.BANK.EXPOSURE WHERE CUSTOMER_NUMBER = '2005'") == [["Enterprise60 Group", "150000.0"]])
+    lake = lambda sql: doors["databricks"].call("POST", "/api/2.0/sql/statements", {"warehouse_id": "a1b2c3d4e5f60718", "statement": sql})[1]["result"]["data_array"]
+    check("bank: the shop sells its trees every December", [round(float(x[1]), -4) for x in lake("SELECT month, received_eur FROM main.bank.account_months WHERE customer_number = '2012' AND month LIKE '%-12' ORDER BY month")] == [160000.0, 170000.0])
+    claim = doors["salesforce"].get("/services/data/v66.0/query?q=SELECT Payment_ID__c FROM Payment_Claim__c WHERE Name = 'PCL-0001'")[1]["records"][0]["Payment_ID__c"]
+    check("bank: a telephone nobody knew", lake("SELECT device_known_since, country FROM main.bank.sign_ins WHERE payment_id = '%s'" % claim) == [[None, "LT"]] and f.get("/v1/transaction/payments/" + claim)[1]["data"]["attributes"]["amount"] == "2400.00")
+    check("bank: who may decide about a loan", [x["worker"] for x in doors["workday"].get("/ccx/service/customreport2/company0/bank/Authority_Limits?subject=Business loans&upTo[gt]=1000000")[1]["Report_Entry"]] == ["Tove Novak"])
+    check("bank: valuers with a contract", [x["name"] for x in doors["coupa"].get("/api/service_partners?status=active&service=Valuation of property")[1]] == ["Enterprise82 Surveyors"])
+    sap, service = doors["sap"], "/sap/opu/odata/sap/YY1_BANKPOSTING_CDS/YY1_BankPosting"
+    token = sap.call("GET", "/sap/opu/odata/sap/YY1_BANKPOSTING_CDS/", headers={"X-CSRF-Token": "Fetch"})[2]["X-CSRF-Token"]
+    st, out, _ = sap.call("POST", service, {"PostingType": "refund", "Reference": "PCL-0001", "CustomerNumber": "3001", "PostingAmount": 2400}, {"X-CSRF-Token": token})
+    check("bank: what is booked in SAP is parked first", st == 201 and out["d"]["PostingStatus"] == "parked" and out["d"]["PostingID"] == "8000002", out)
+    for table, number in (("u_suspicion_report", "SUS0001002"), ("u_legal_file", "LGL0001002")):
+        st, out, _ = doors["servicenow"].call("POST", "/api/now/table/" + table, {"u_alert": "ALR0002001", "u_facts": "x"} if "susp" in table else {"u_title": "x", "u_content": "y"})
+        check("bank: a file in %s" % table, out["result"]["number"] == number, out)
+    bad, got = m.tool("search", record="loan_account", filters=[{"field": "daysInArrears", "op": ">", "value": "90"}])
+    check("bank: agents reach the same over MCP", not bad and got["total"] == 1 and got["records"][0]["id"] == "L-5002", got)
+    check("bank: a person has no sign-in page there", s.api("POST", "/accounts", {"system": "mambu", "kind": "person", "name": "x", "email": "a@b.example", "scopes": []})[0] == 400 and s.api("POST", "/apps", {"system": "form3", "name": "x", "redirectUris": [BACK]})[0] == 400)
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         sim = kit.Sim(workdir=tmp).start()
@@ -778,6 +891,7 @@ def main():
                 fn(doors[fn.__name__], s)
             warehouses(doors, s)
             guidewire(doors, s)
+            bank(doors, s)
             s.api("POST", "/sap/reset")
             s.api("POST", "/salesforce/reset")
             mcp(doors, s)

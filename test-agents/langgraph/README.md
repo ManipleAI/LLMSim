@@ -57,7 +57,14 @@ chat with.
 .venv/bin/python llmsim/flows.py             # 22 flows of the assistant on its own
 .venv/bin/python llmsim/company.py           # 10 jobs for a company of seven agents on six core systems, on a real model
 .venv/bin/python llmsim/core_systems.py      # 17 jobs in the core systems, on a real model
+.venv/bin/python llmsim/business_cases.py    # 38 cases of a bank, an insurer and a buyer, on a real model; bank-, claim- or supplier- runs one part
 ```
+
+`business_cases.py` gives one agent the cases that the guide describes under Core systems: 23 of a
+bank, 8 insurance claims and 6 new suppliers, and a control that has to fail. What counts is what is in
+the systems afterwards: the amount that was booked, the letter that must not say why, and that nothing
+else was changed. `AT_ONCE=6` runs six at a time. The cases themselves are checked without a model by
+`python3 tests/test_business_cases.py`.
 
 `capabilities.py` saves what the scenarios use and leaves it in place, so every part has its page
 in the console and every scenario its canvas:
